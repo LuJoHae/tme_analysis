@@ -44,8 +44,8 @@ def calculate_discrimination_bootstrap(
     n_resp = int(np.sum(arr_true == 1.0))
     prevalence = float(n_resp / n) if n > 0 else 0.5
 
-    point_roc = calculate_roc_auc(arr_true, arr_score)
-    point_pr = calculate_pr_auc(arr_true, arr_score)
+    point_roc = calculate_roc_auc(y_true, y_score)
+    point_pr = calculate_pr_auc(y_true, y_score)
     delta_pr = point_pr - prevalence
 
     if n_bootstrap <= 0 or len(np.unique(arr_true)) < 2:
@@ -63,23 +63,55 @@ def calculate_discrimination_bootstrap(
         }
 
     rng = np.random.default_rng(seed)
+    order = np.argsort(-arr_score, kind="mergesort")
+    s_sorted = arr_score[order]
+    y_sorted = (arr_true[order] == 1.0).astype(np.float64)
+    is_new = np.empty(n, dtype=bool)
+    is_new[0] = True
+    if n > 1:
+        is_new[1:] = s_sorted[1:] != s_sorted[:-1]
+    bucket_id = np.cumsum(is_new) - 1
+    m_buckets = int(bucket_id[-1]) + 1
+
     boot_roc: list[float] = []
     boot_pr: list[float] = []
 
     for _ in range(n_bootstrap):
         idx = rng.choice(n, size=n, replace=True)
-        b_true = arr_true[idx]
-        b_score = arr_score[idx]
-        if len(np.unique(b_true)) < 2:
+        w = np.bincount(idx, minlength=n).astype(np.float64)[order]
+        pos_w = w * y_sorted
+        n_pos_b = float(pos_w.sum())
+        if n_pos_b == 0.0 or n_pos_b == float(n):
             continue
-        try:
-            r_val = float(roc_auc_score(b_true, b_score))
-            prec, rec, _ = precision_recall_curve(b_true, b_score)
-            p_val = float(auc(rec, prec))
-            boot_roc.append(r_val)
-            boot_pr.append(p_val)
-        except Exception:
-            continue
+        n_neg_b = float(n) - n_pos_b
+
+        if m_buckets == n:
+            b_pos = pos_w
+            b_tot = w
+        else:
+            b_pos = np.bincount(bucket_id, weights=pos_w, minlength=m_buckets)
+            b_tot = np.bincount(bucket_id, weights=w, minlength=m_buckets)
+
+        active = b_tot > 0.0
+        b_pos = b_pos[active]
+        b_tot = b_tot[active]
+        b_neg = b_tot - b_pos
+
+        cum_neg_before = np.cumsum(b_neg) - b_neg
+        u_stat = float(np.sum(b_pos * (n_neg_b - cum_neg_before - 0.5 * b_neg)))
+        r_val = u_stat / (n_pos_b * n_neg_b)
+
+        tps = np.cumsum(b_pos)
+        tot_pred = np.cumsum(b_tot)
+        last_ind = int(np.searchsorted(tps, tps[-1]))
+        tps_sl = tps[: last_ind + 1]
+        tot_sl = tot_pred[: last_ind + 1]
+        prec = np.concatenate([np.array([1.0]), tps_sl / tot_sl])
+        rec = np.concatenate([np.array([0.0]), tps_sl / n_pos_b])
+        p_val = float(np.trapezoid(prec, rec))
+
+        boot_roc.append(r_val)
+        boot_pr.append(p_val)
 
     if not boot_roc or not boot_pr:
         return {

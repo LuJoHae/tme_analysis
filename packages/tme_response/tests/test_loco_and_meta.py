@@ -312,3 +312,33 @@ def test_pool_loco_predictions_uses_only_other_cohorts() -> None:
     # For C3, training scores (C1 + C2) are [0, 2, 0, 2] -> mean=1.0, std=1.0, so C3 scores [10, 12] -> [9.0, 11.0]
     c3_scores = df_out.filter(pl.col("sample_id").str.starts_with("C3::"))["score"].to_list()
     assert np.allclose(c3_scores, [9.0, 11.0], atol=1e-6)
+
+
+def test_fast_bootstrap_matches_sklearn_exact() -> None:
+    """Verify bucketed fast bootstrap matches sklearn roc_auc_score and auc(rec, prec) to 1e-12."""
+    from sklearn.metrics import auc, precision_recall_curve, roc_auc_score
+    from tme_response.evaluation.metrics import calculate_discrimination_bootstrap
+
+    rng0 = np.random.default_rng(77)
+    y_true = np.array([1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0])
+    # Include deliberate ties
+    y_score = np.round(rng0.normal(size=len(y_true)), 1)
+
+    fast_res = calculate_discrimination_bootstrap(y_true.tolist(), y_score.tolist(), n_bootstrap=100, seed=42)
+
+    rng_sk = np.random.default_rng(42)
+    sk_roc: list[float] = []
+    sk_pr: list[float] = []
+    for _ in range(100):
+        idx = rng_sk.choice(len(y_true), size=len(y_true), replace=True)
+        bt, bs = y_true[idx], y_score[idx]
+        if len(np.unique(bt)) < 2:
+            continue
+        sk_roc.append(float(roc_auc_score(bt, bs)))
+        pr, rc, _ = precision_recall_curve(bt, bs)
+        sk_pr.append(float(auc(rc, pr)))
+
+    assert np.isclose(fast_res["roc_auc_ci_lower"], float(np.percentile(sk_roc, 2.5)), atol=1e-12)
+    assert np.isclose(fast_res["roc_auc_ci_upper"], float(np.percentile(sk_roc, 97.5)), atol=1e-12)
+    assert np.isclose(fast_res["pr_auc_ci_lower"], float(np.percentile(sk_pr, 2.5)), atol=1e-12)
+    assert np.isclose(fast_res["pr_auc_ci_upper"], float(np.percentile(sk_pr, 97.5)), atol=1e-12)
