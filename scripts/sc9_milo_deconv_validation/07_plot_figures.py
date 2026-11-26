@@ -44,7 +44,30 @@ if str(REPO_ROOT / "packages" / "tme_response" / "src") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "packages" / "tme_response" / "src"))
 
 from plotting_utils import rasterize_svg_to_png
+from tme_response.evaluation.pooling import summarize_cross_cohort_metrics
 from tme_response.visualization.display_labels import with_display_labels
+
+
+def _auto_auc_domain(
+    vals: np.ndarray[Any, Any],
+    pad: float = 0.02,
+    step: float = 0.02,
+    include_val: float | None = None,
+) -> list[float]:
+    """Compute clean rounded [low, high] y-axis domain enclosing empirical values without clipping."""
+    finite = vals[np.isfinite(vals)]
+    if len(finite) == 0:
+        return [0.45, 0.75]
+    vmin = float(np.min(finite))
+    vmax = float(np.max(finite))
+    if include_val is not None:
+        vmin = min(vmin, include_val)
+        vmax = max(vmax, include_val)
+    lo = float(np.floor((vmin - pad) / step) * step)
+    hi = float(np.ceil((vmax + pad) / step) * step)
+    lo = max(0.0, round(lo, 2))
+    hi = min(1.0, round(max(hi, lo + 2 * step), 2))
+    return [lo, hi]
 
 PANEL_W_FIG1: Final[int] = 280
 PANEL_H_FIG1: Final[int] = 195
@@ -370,24 +393,27 @@ def plot_fig1_predictive_capacity(data_dir: Path, results_dir: Path) -> Result[P
 
         base = alt.Chart(df_full_pd)
         base_all = alt.Chart(df_all_pd)
+        dom_mel = _auto_auc_domain(df["melanoma_multivariate_auc"].to_numpy(), pad=0.02, step=0.02)
+        dom_pan = _auto_auc_domain(df["pancancer_multivariate_auc"].to_numpy(), pad=0.02, step=0.02)
+        dom_coh = _auto_auc_domain(df["mean_cohort_multivariate_auc"].to_numpy(), pad=0.02, step=0.02)
 
         # Row 1: AUC by Leiden Resolution (Boxplot + Jitter + Mean Trendline)
         panel_a = (
             alt.layer(
                 base.mark_boxplot(size=20, outliers=False, opacity=0.8).encode(
                     x=alt.X("resolution:O", title="Leiden Resolution", axis=alt.Axis(labelAngle=0)),
-                    y=alt.Y("melanoma_multivariate_auc:Q", title="Melanoma Response AUC", scale=alt.Scale(domain=[0.54, 0.74])),
+                    y=alt.Y("melanoma_multivariate_auc:Q", title="Melanoma Response AUC", scale=alt.Scale(domain=dom_mel)),
                 ),
                 alt.Chart(df_full_pd).mark_circle(size=32, opacity=0.6).encode(
                     x=alt.X("resolution:O", title="Leiden Resolution", axis=alt.Axis(labelAngle=0)),
                     xOffset="res_jitter:Q",
-                    y=alt.Y("melanoma_multivariate_auc:Q", scale=alt.Scale(domain=[0.54, 0.74])),
+                    y=alt.Y("melanoma_multivariate_auc:Q", scale=alt.Scale(domain=dom_mel)),
                     color=alt.Color("reference_type:N", title="Reference", scale=color_scale, legend=ref_legend),
                     tooltip=["reference_type", "reference_category", "resolution", "melanoma_multivariate_auc", "n_clusters"],
                 ),
                 alt.Chart(df_res_summary).mark_line(color="#e41a1c", strokeWidth=2.5, point=alt.OverlayMarkDef(size=50, color="#e41a1c")).encode(
                     x=alt.X("resolution:O", axis=alt.Axis(labelAngle=0)),
-                    y=alt.Y("mean_mel_auc:Q", scale=alt.Scale(domain=[0.54, 0.74])),
+                    y=alt.Y("mean_mel_auc:Q", scale=alt.Scale(domain=dom_mel)),
                 ),
             )
             .properties(title=["Melanoma Response AUC", r1_a_p, r1_a_s], width=PANEL_W_FIG1, height=PANEL_H_FIG1)
@@ -397,18 +423,18 @@ def plot_fig1_predictive_capacity(data_dir: Path, results_dir: Path) -> Result[P
             alt.layer(
                 base.mark_boxplot(size=20, outliers=False, opacity=0.8).encode(
                     x=alt.X("resolution:O", title="Leiden Resolution", axis=alt.Axis(labelAngle=0)),
-                    y=alt.Y("pancancer_multivariate_auc:Q", title="Pan-Cancer Response AUC", scale=alt.Scale(domain=[0.50, 0.68])),
+                    y=alt.Y("pancancer_multivariate_auc:Q", title="Pan-Cancer Response AUC", scale=alt.Scale(domain=dom_pan)),
                 ),
                 alt.Chart(df_full_pd).mark_circle(size=32, opacity=0.6).encode(
                     x=alt.X("resolution:O", title="Leiden Resolution", axis=alt.Axis(labelAngle=0)),
                     xOffset="res_jitter:Q",
-                    y=alt.Y("pancancer_multivariate_auc:Q", scale=alt.Scale(domain=[0.50, 0.68])),
+                    y=alt.Y("pancancer_multivariate_auc:Q", scale=alt.Scale(domain=dom_pan)),
                     color=alt.Color("reference_type:N", scale=color_scale, legend=None),
                     tooltip=["reference_type", "reference_category", "resolution", "pancancer_multivariate_auc", "n_clusters"],
                 ),
                 alt.Chart(df_res_summary).mark_line(color="#e41a1c", strokeWidth=2.5, point=alt.OverlayMarkDef(size=50, color="#e41a1c")).encode(
                     x=alt.X("resolution:O", axis=alt.Axis(labelAngle=0)),
-                    y=alt.Y("mean_pan_auc:Q", scale=alt.Scale(domain=[0.50, 0.68])),
+                    y=alt.Y("mean_pan_auc:Q", scale=alt.Scale(domain=dom_pan)),
                 ),
             )
             .properties(title=["Pan-Cancer Response AUC", r1_b_p, r1_b_s], width=PANEL_W_FIG1, height=PANEL_H_FIG1)
@@ -418,18 +444,18 @@ def plot_fig1_predictive_capacity(data_dir: Path, results_dir: Path) -> Result[P
             alt.layer(
                 base.mark_boxplot(size=20, outliers=False, opacity=0.8).encode(
                     x=alt.X("resolution:O", title="Leiden Resolution", axis=alt.Axis(labelAngle=0)),
-                    y=alt.Y("mean_cohort_multivariate_auc:Q", title="Mean Cohort Response AUC", scale=alt.Scale(domain=[0.58, 0.78])),
+                    y=alt.Y("mean_cohort_multivariate_auc:Q", title="Mean Cohort Response AUC", scale=alt.Scale(domain=dom_coh)),
                 ),
                 alt.Chart(df_full_pd).mark_circle(size=32, opacity=0.6).encode(
                     x=alt.X("resolution:O", title="Leiden Resolution", axis=alt.Axis(labelAngle=0)),
                     xOffset="res_jitter:Q",
-                    y=alt.Y("mean_cohort_multivariate_auc:Q", scale=alt.Scale(domain=[0.58, 0.78])),
+                    y=alt.Y("mean_cohort_multivariate_auc:Q", scale=alt.Scale(domain=dom_coh)),
                     color=alt.Color("reference_type:N", scale=color_scale, legend=None),
                     tooltip=["reference_type", "reference_category", "resolution", "mean_cohort_multivariate_auc", "n_clusters"],
                 ),
                 alt.Chart(df_res_summary).mark_line(color="#e41a1c", strokeWidth=2.5, point=alt.OverlayMarkDef(size=50, color="#e41a1c")).encode(
                     x=alt.X("resolution:O", axis=alt.Axis(labelAngle=0)),
-                    y=alt.Y("mean_coh_auc:Q", scale=alt.Scale(domain=[0.58, 0.78])),
+                    y=alt.Y("mean_coh_auc:Q", scale=alt.Scale(domain=dom_coh)),
                 ),
             )
             .properties(title=["Mean Cohort Response AUC", r1_c_p, r1_c_s], width=PANEL_W_FIG1, height=PANEL_H_FIG1)
@@ -440,18 +466,18 @@ def plot_fig1_predictive_capacity(data_dir: Path, results_dir: Path) -> Result[P
             alt.layer(
                 base.mark_boxplot(size=20, outliers=False, opacity=0.8).encode(
                     x=alt.X("cluster_bin:O", title="Number of Cell States (Regimes)", sort=bin_order, axis=alt.Axis(labelAngle=0)),
-                    y=alt.Y("melanoma_multivariate_auc:Q", title="Melanoma Response AUC", scale=alt.Scale(domain=[0.54, 0.74])),
+                    y=alt.Y("melanoma_multivariate_auc:Q", title="Melanoma Response AUC", scale=alt.Scale(domain=dom_mel)),
                 ),
                 alt.Chart(df_full_pd).mark_circle(size=32, opacity=0.6).encode(
                     x=alt.X("cluster_bin:O", title="Number of Cell States (Regimes)", sort=bin_order, axis=alt.Axis(labelAngle=0)),
                     xOffset="cluster_jitter:Q",
-                    y=alt.Y("melanoma_multivariate_auc:Q", scale=alt.Scale(domain=[0.54, 0.74])),
+                    y=alt.Y("melanoma_multivariate_auc:Q", scale=alt.Scale(domain=dom_mel)),
                     color=alt.Color("reference_type:N", scale=color_scale, legend=None),
                     tooltip=["reference_type", "n_clusters", "resolution", "melanoma_multivariate_auc"],
                 ),
                 alt.Chart(df_cluster_summary).mark_line(color="#e41a1c", strokeWidth=2.5, point=alt.OverlayMarkDef(size=50, color="#e41a1c")).encode(
                     x=alt.X("cluster_bin:O", sort=bin_order, axis=alt.Axis(labelAngle=0)),
-                    y=alt.Y("mean_mel_auc:Q", scale=alt.Scale(domain=[0.54, 0.74])),
+                    y=alt.Y("mean_mel_auc:Q", scale=alt.Scale(domain=dom_mel)),
                 ),
             )
             .properties(title=["Melanoma AUC vs Cell States", r2_d_p, r2_d_s], width=PANEL_W_FIG1, height=PANEL_H_FIG1)
@@ -461,18 +487,18 @@ def plot_fig1_predictive_capacity(data_dir: Path, results_dir: Path) -> Result[P
             alt.layer(
                 base.mark_boxplot(size=20, outliers=False, opacity=0.8).encode(
                     x=alt.X("cluster_bin:O", title="Number of Cell States (Regimes)", sort=bin_order, axis=alt.Axis(labelAngle=0)),
-                    y=alt.Y("pancancer_multivariate_auc:Q", title="Pan-Cancer Response AUC", scale=alt.Scale(domain=[0.50, 0.68])),
+                    y=alt.Y("pancancer_multivariate_auc:Q", title="Pan-Cancer Response AUC", scale=alt.Scale(domain=dom_pan)),
                 ),
                 alt.Chart(df_full_pd).mark_circle(size=32, opacity=0.6).encode(
                     x=alt.X("cluster_bin:O", title="Number of Cell States (Regimes)", sort=bin_order, axis=alt.Axis(labelAngle=0)),
                     xOffset="cluster_jitter:Q",
-                    y=alt.Y("pancancer_multivariate_auc:Q", scale=alt.Scale(domain=[0.50, 0.68])),
+                    y=alt.Y("pancancer_multivariate_auc:Q", scale=alt.Scale(domain=dom_pan)),
                     color=alt.Color("reference_type:N", scale=color_scale, legend=None),
                     tooltip=["reference_type", "n_clusters", "resolution", "pancancer_multivariate_auc"],
                 ),
                 alt.Chart(df_cluster_summary).mark_line(color="#e41a1c", strokeWidth=2.5, point=alt.OverlayMarkDef(size=50, color="#e41a1c")).encode(
                     x=alt.X("cluster_bin:O", sort=bin_order, axis=alt.Axis(labelAngle=0)),
-                    y=alt.Y("mean_pan_auc:Q", scale=alt.Scale(domain=[0.50, 0.68])),
+                    y=alt.Y("mean_pan_auc:Q", scale=alt.Scale(domain=dom_pan)),
                 ),
             )
             .properties(title=["Pan-Cancer AUC vs Cell States", r2_e_p, r2_e_s], width=PANEL_W_FIG1, height=PANEL_H_FIG1)
@@ -482,18 +508,18 @@ def plot_fig1_predictive_capacity(data_dir: Path, results_dir: Path) -> Result[P
             alt.layer(
                 base.mark_boxplot(size=20, outliers=False, opacity=0.8).encode(
                     x=alt.X("cluster_bin:O", title="Number of Cell States (Regimes)", sort=bin_order, axis=alt.Axis(labelAngle=0)),
-                    y=alt.Y("mean_cohort_multivariate_auc:Q", title="Mean Cohort Response AUC", scale=alt.Scale(domain=[0.58, 0.78])),
+                    y=alt.Y("mean_cohort_multivariate_auc:Q", title="Mean Cohort Response AUC", scale=alt.Scale(domain=dom_coh)),
                 ),
                 alt.Chart(df_full_pd).mark_circle(size=32, opacity=0.6).encode(
                     x=alt.X("cluster_bin:O", title="Number of Cell States (Regimes)", sort=bin_order, axis=alt.Axis(labelAngle=0)),
                     xOffset="cluster_jitter:Q",
-                    y=alt.Y("mean_cohort_multivariate_auc:Q", scale=alt.Scale(domain=[0.58, 0.78])),
+                    y=alt.Y("mean_cohort_multivariate_auc:Q", scale=alt.Scale(domain=dom_coh)),
                     color=alt.Color("reference_type:N", scale=color_scale, legend=None),
                     tooltip=["reference_type", "n_clusters", "resolution", "mean_cohort_multivariate_auc"],
                 ),
                 alt.Chart(df_cluster_summary).mark_line(color="#e41a1c", strokeWidth=2.5, point=alt.OverlayMarkDef(size=50, color="#e41a1c")).encode(
                     x=alt.X("cluster_bin:O", sort=bin_order, axis=alt.Axis(labelAngle=0)),
-                    y=alt.Y("mean_coh_auc:Q", scale=alt.Scale(domain=[0.58, 0.78])),
+                    y=alt.Y("mean_coh_auc:Q", scale=alt.Scale(domain=dom_coh)),
                 ),
             )
             .properties(title=["Mean Cohort AUC vs Cell States", r2_f_p, r2_f_s], width=PANEL_W_FIG1, height=PANEL_H_FIG1)
@@ -504,18 +530,18 @@ def plot_fig1_predictive_capacity(data_dir: Path, results_dir: Path) -> Result[P
             alt.layer(
                 base.mark_boxplot(size=28, outliers=False, opacity=0.8).encode(
                     x=alt.X("n_datasets:O", title="Integrated Single-Cell Datasets", axis=alt.Axis(labelAngle=0)),
-                    y=alt.Y("melanoma_multivariate_auc:Q", title="Melanoma Response AUC", scale=alt.Scale(domain=[0.54, 0.74])),
+                    y=alt.Y("melanoma_multivariate_auc:Q", title="Melanoma Response AUC", scale=alt.Scale(domain=dom_mel)),
                 ),
                 alt.Chart(df_full_pd).mark_circle(size=32, opacity=0.6).encode(
                     x=alt.X("n_datasets:O", title="Integrated Single-Cell Datasets", axis=alt.Axis(labelAngle=0)),
                     xOffset="dataset_jitter:Q",
-                    y=alt.Y("melanoma_multivariate_auc:Q", scale=alt.Scale(domain=[0.54, 0.74])),
+                    y=alt.Y("melanoma_multivariate_auc:Q", scale=alt.Scale(domain=dom_mel)),
                     color=alt.Color("reference_type:N", scale=color_scale, legend=None),
                     tooltip=["reference_type", "n_datasets", "resolution", "melanoma_multivariate_auc"],
                 ),
                 alt.Chart(df_ds_summary).mark_line(color="#e41a1c", strokeWidth=2.5, point=alt.OverlayMarkDef(size=50, color="#e41a1c")).encode(
                     x=alt.X("n_datasets:O", axis=alt.Axis(labelAngle=0)),
-                    y=alt.Y("mean_mel_auc:Q", scale=alt.Scale(domain=[0.54, 0.74])),
+                    y=alt.Y("mean_mel_auc:Q", scale=alt.Scale(domain=dom_mel)),
                 ),
             )
             .properties(title=["Melanoma AUC vs Datasets", r3_g_p, r3_g_s], width=PANEL_W_FIG1, height=PANEL_H_FIG1)
@@ -525,18 +551,18 @@ def plot_fig1_predictive_capacity(data_dir: Path, results_dir: Path) -> Result[P
             alt.layer(
                 base.mark_boxplot(size=28, outliers=False, opacity=0.8).encode(
                     x=alt.X("n_datasets:O", title="Integrated Single-Cell Datasets", axis=alt.Axis(labelAngle=0)),
-                    y=alt.Y("pancancer_multivariate_auc:Q", title="Pan-Cancer Response AUC", scale=alt.Scale(domain=[0.50, 0.68])),
+                    y=alt.Y("pancancer_multivariate_auc:Q", title="Pan-Cancer Response AUC", scale=alt.Scale(domain=dom_pan)),
                 ),
                 alt.Chart(df_full_pd).mark_circle(size=32, opacity=0.6).encode(
                     x=alt.X("n_datasets:O", title="Integrated Single-Cell Datasets", axis=alt.Axis(labelAngle=0)),
                     xOffset="dataset_jitter:Q",
-                    y=alt.Y("pancancer_multivariate_auc:Q", scale=alt.Scale(domain=[0.50, 0.68])),
+                    y=alt.Y("pancancer_multivariate_auc:Q", scale=alt.Scale(domain=dom_pan)),
                     color=alt.Color("reference_type:N", scale=color_scale, legend=None),
                     tooltip=["reference_type", "n_datasets", "resolution", "pancancer_multivariate_auc"],
                 ),
                 alt.Chart(df_ds_summary).mark_line(color="#e41a1c", strokeWidth=2.5, point=alt.OverlayMarkDef(size=50, color="#e41a1c")).encode(
                     x=alt.X("n_datasets:O", axis=alt.Axis(labelAngle=0)),
-                    y=alt.Y("mean_pan_auc:Q", scale=alt.Scale(domain=[0.50, 0.68])),
+                    y=alt.Y("mean_pan_auc:Q", scale=alt.Scale(domain=dom_pan)),
                 ),
             )
             .properties(title=["Pan-Cancer AUC vs Datasets", r3_h_p, r3_h_s], width=PANEL_W_FIG1, height=PANEL_H_FIG1)
@@ -546,18 +572,18 @@ def plot_fig1_predictive_capacity(data_dir: Path, results_dir: Path) -> Result[P
             alt.layer(
                 base.mark_boxplot(size=28, outliers=False, opacity=0.8).encode(
                     x=alt.X("n_datasets:O", title="Integrated Single-Cell Datasets", axis=alt.Axis(labelAngle=0)),
-                    y=alt.Y("mean_cohort_multivariate_auc:Q", title="Mean Cohort Response AUC", scale=alt.Scale(domain=[0.58, 0.78])),
+                    y=alt.Y("mean_cohort_multivariate_auc:Q", title="Mean Cohort Response AUC", scale=alt.Scale(domain=dom_coh)),
                 ),
                 alt.Chart(df_full_pd).mark_circle(size=32, opacity=0.6).encode(
                     x=alt.X("n_datasets:O", title="Integrated Single-Cell Datasets", axis=alt.Axis(labelAngle=0)),
                     xOffset="dataset_jitter:Q",
-                    y=alt.Y("mean_cohort_multivariate_auc:Q", scale=alt.Scale(domain=[0.58, 0.78])),
+                    y=alt.Y("mean_cohort_multivariate_auc:Q", scale=alt.Scale(domain=dom_coh)),
                     color=alt.Color("reference_type:N", scale=color_scale, legend=None),
                     tooltip=["reference_type", "n_datasets", "resolution", "mean_cohort_multivariate_auc"],
                 ),
                 alt.Chart(df_ds_summary).mark_line(color="#e41a1c", strokeWidth=2.5, point=alt.OverlayMarkDef(size=50, color="#e41a1c")).encode(
                     x=alt.X("n_datasets:O", axis=alt.Axis(labelAngle=0)),
-                    y=alt.Y("mean_coh_auc:Q", scale=alt.Scale(domain=[0.58, 0.78])),
+                    y=alt.Y("mean_coh_auc:Q", scale=alt.Scale(domain=dom_coh)),
                 ),
             )
             .properties(title=["Mean Cohort AUC vs Datasets", r3_i_p, r3_i_s], width=PANEL_W_FIG1, height=PANEL_H_FIG1)
@@ -568,13 +594,13 @@ def plot_fig1_predictive_capacity(data_dir: Path, results_dir: Path) -> Result[P
             alt.layer(
                 base_all.mark_circle(size=26, opacity=0.45).encode(
                     x=alt.X("n_cells:Q", title="Total Single Cells", scale=alt.Scale(type="log")),
-                    y=alt.Y("melanoma_multivariate_auc:Q", title="Melanoma Response AUC", scale=alt.Scale(domain=[0.54, 0.74])),
+                    y=alt.Y("melanoma_multivariate_auc:Q", title="Melanoma Response AUC", scale=alt.Scale(domain=dom_mel)),
                     color=alt.Color("reference_type:N", scale=color_scale, legend=None),
                     tooltip=["reference_type", "n_cells", "melanoma_multivariate_auc"],
                 ),
                 alt.Chart(df_reg_mel).mark_line(color="#1f77b4", strokeWidth=2.5).encode(
                     x="n_cells:Q",
-                    y=alt.Y("melanoma_multivariate_auc:Q", scale=alt.Scale(domain=[0.54, 0.74])),
+                    y=alt.Y("melanoma_multivariate_auc:Q", scale=alt.Scale(domain=dom_mel)),
                 ),
             )
             .properties(title=["Melanoma AUC vs Cells (log)", r4_j_p, r4_j_s], width=PANEL_W_FIG1, height=PANEL_H_FIG1)
@@ -584,13 +610,13 @@ def plot_fig1_predictive_capacity(data_dir: Path, results_dir: Path) -> Result[P
             alt.layer(
                 base_all.mark_circle(size=26, opacity=0.45).encode(
                     x=alt.X("n_cells:Q", title="Total Single Cells", scale=alt.Scale(type="log")),
-                    y=alt.Y("pancancer_multivariate_auc:Q", title="Pan-Cancer Response AUC", scale=alt.Scale(domain=[0.50, 0.68])),
+                    y=alt.Y("pancancer_multivariate_auc:Q", title="Pan-Cancer Response AUC", scale=alt.Scale(domain=dom_pan)),
                     color=alt.Color("reference_type:N", scale=color_scale, legend=None),
                     tooltip=["reference_type", "n_cells", "pancancer_multivariate_auc"],
                 ),
                 alt.Chart(df_reg_pan).mark_line(color="#1f77b4", strokeWidth=2.5).encode(
                     x="n_cells:Q",
-                    y=alt.Y("pancancer_multivariate_auc:Q", scale=alt.Scale(domain=[0.50, 0.68])),
+                    y=alt.Y("pancancer_multivariate_auc:Q", scale=alt.Scale(domain=dom_pan)),
                 ),
             )
             .properties(title=["Pan-Cancer AUC vs Cells (log)", r4_k_p, r4_k_s], width=PANEL_W_FIG1, height=PANEL_H_FIG1)
@@ -600,13 +626,13 @@ def plot_fig1_predictive_capacity(data_dir: Path, results_dir: Path) -> Result[P
             alt.layer(
                 base_all.mark_circle(size=26, opacity=0.45).encode(
                     x=alt.X("n_cells:Q", title="Total Single Cells", scale=alt.Scale(type="log")),
-                    y=alt.Y("mean_cohort_multivariate_auc:Q", title="Mean Cohort Response AUC", scale=alt.Scale(domain=[0.58, 0.78])),
+                    y=alt.Y("mean_cohort_multivariate_auc:Q", title="Mean Cohort Response AUC", scale=alt.Scale(domain=dom_coh)),
                     color=alt.Color("reference_type:N", scale=color_scale, legend=None),
                     tooltip=["reference_type", "n_cells", "mean_cohort_multivariate_auc"],
                 ),
                 alt.Chart(df_reg_coh).mark_line(color="#1f77b4", strokeWidth=2.5).encode(
                     x="n_cells:Q",
-                    y=alt.Y("mean_cohort_multivariate_auc:Q", scale=alt.Scale(domain=[0.58, 0.78])),
+                    y=alt.Y("mean_cohort_multivariate_auc:Q", scale=alt.Scale(domain=dom_coh)),
                 ),
             )
             .properties(title=["Mean Cohort AUC vs Cells (log)", r4_l_p, r4_l_s], width=PANEL_W_FIG1, height=PANEL_H_FIG1)
@@ -637,16 +663,16 @@ def plot_fig1_predictive_capacity(data_dir: Path, results_dir: Path) -> Result[P
             alt.layer(
                 base_sub_line.mark_line(strokeWidth=2.5, color="#1f77b4").encode(
                     x=alt.X("subsample_fraction:Q", title="Fraction of Sampled Cells", axis=alt.Axis(format="%")),
-                    y=alt.Y("melanoma_multivariate_auc:Q", title="Melanoma Response AUC", scale=alt.Scale(domain=[0.54, 0.74])),
+                    y=alt.Y("melanoma_multivariate_auc:Q", title="Melanoma Response AUC", scale=alt.Scale(domain=dom_mel)),
                 ),
                 base_sub_line.mark_point(size=70, filled=True, color="#1f77b4").encode(
                     x="subsample_fraction:Q",
-                    y=alt.Y("melanoma_multivariate_auc:Q", scale=alt.Scale(domain=[0.54, 0.74])),
+                    y=alt.Y("melanoma_multivariate_auc:Q", scale=alt.Scale(domain=dom_mel)),
                     tooltip=["subsample_fraction", "melanoma_multivariate_auc"],
                 ),
                 base_sub_pts.mark_circle(size=25, opacity=0.35, color="#1f77b4").encode(
                     x="subsample_fraction:Q",
-                    y=alt.Y("melanoma_multivariate_auc:Q", scale=alt.Scale(domain=[0.54, 0.74])),
+                    y=alt.Y("melanoma_multivariate_auc:Q", scale=alt.Scale(domain=dom_mel)),
                     tooltip=["reference_type", "resolution", "melanoma_multivariate_auc"],
                 ),
             )
@@ -657,16 +683,16 @@ def plot_fig1_predictive_capacity(data_dir: Path, results_dir: Path) -> Result[P
             alt.layer(
                 base_sub_line.mark_line(strokeWidth=2.5, color="#1f77b4").encode(
                     x=alt.X("subsample_fraction:Q", title="Fraction of Sampled Cells", axis=alt.Axis(format="%")),
-                    y=alt.Y("pancancer_multivariate_auc:Q", title="Pan-Cancer Response AUC", scale=alt.Scale(domain=[0.50, 0.68])),
+                    y=alt.Y("pancancer_multivariate_auc:Q", title="Pan-Cancer Response AUC", scale=alt.Scale(domain=dom_pan)),
                 ),
                 base_sub_line.mark_point(size=70, filled=True, color="#1f77b4").encode(
                     x="subsample_fraction:Q",
-                    y=alt.Y("pancancer_multivariate_auc:Q", scale=alt.Scale(domain=[0.50, 0.68])),
+                    y=alt.Y("pancancer_multivariate_auc:Q", scale=alt.Scale(domain=dom_pan)),
                     tooltip=["subsample_fraction", "pancancer_multivariate_auc"],
                 ),
                 base_sub_pts.mark_circle(size=25, opacity=0.35, color="#1f77b4").encode(
                     x="subsample_fraction:Q",
-                    y=alt.Y("pancancer_multivariate_auc:Q", scale=alt.Scale(domain=[0.50, 0.68])),
+                    y=alt.Y("pancancer_multivariate_auc:Q", scale=alt.Scale(domain=dom_pan)),
                     tooltip=["reference_type", "resolution", "pancancer_multivariate_auc"],
                 ),
             )
@@ -677,16 +703,16 @@ def plot_fig1_predictive_capacity(data_dir: Path, results_dir: Path) -> Result[P
             alt.layer(
                 base_sub_line.mark_line(strokeWidth=2.5, color="#1f77b4").encode(
                     x=alt.X("subsample_fraction:Q", title="Fraction of Sampled Cells", axis=alt.Axis(format="%")),
-                    y=alt.Y("mean_cohort_multivariate_auc:Q", title="Mean Cohort Response AUC", scale=alt.Scale(domain=[0.58, 0.78])),
+                    y=alt.Y("mean_cohort_multivariate_auc:Q", title="Mean Cohort Response AUC", scale=alt.Scale(domain=dom_coh)),
                 ),
                 base_sub_line.mark_point(size=70, filled=True, color="#1f77b4").encode(
                     x="subsample_fraction:Q",
-                    y=alt.Y("mean_cohort_multivariate_auc:Q", scale=alt.Scale(domain=[0.58, 0.78])),
+                    y=alt.Y("mean_cohort_multivariate_auc:Q", scale=alt.Scale(domain=dom_coh)),
                     tooltip=["subsample_fraction", "mean_cohort_multivariate_auc"],
                 ),
                 base_sub_pts.mark_circle(size=25, opacity=0.35, color="#1f77b4").encode(
                     x="subsample_fraction:Q",
-                    y=alt.Y("mean_cohort_multivariate_auc:Q", scale=alt.Scale(domain=[0.58, 0.78])),
+                    y=alt.Y("mean_cohort_multivariate_auc:Q", scale=alt.Scale(domain=dom_coh)),
                     tooltip=["reference_type", "resolution", "mean_cohort_multivariate_auc"],
                 ),
             )
@@ -698,12 +724,12 @@ def plot_fig1_predictive_capacity(data_dir: Path, results_dir: Path) -> Result[P
             alt.layer(
                 base_all.mark_boxplot(size=28, outliers=False, opacity=0.8).encode(
                     x=alt.X("reference_category:N", title="Strategy", sort=cat_order),
-                    y=alt.Y("melanoma_multivariate_auc:Q", title="Melanoma AUC", scale=alt.Scale(domain=[0.54, 0.74])),
+                    y=alt.Y("melanoma_multivariate_auc:Q", title="Melanoma AUC", scale=alt.Scale(domain=dom_mel)),
                     color=alt.Color("reference_category:N", title="Strategy", legend=None),
                 ),
                 base_all.mark_circle(size=25, opacity=0.5, xOffset=8).encode(
                     x=alt.X("reference_category:N", title="Strategy", sort=cat_order),
-                    y=alt.Y("melanoma_multivariate_auc:Q", scale=alt.Scale(domain=[0.54, 0.74])),
+                    y=alt.Y("melanoma_multivariate_auc:Q", scale=alt.Scale(domain=dom_mel)),
                     color=alt.Color("reference_type:N", scale=color_scale, legend=None),
                     tooltip=["reference_type", "resolution", "melanoma_multivariate_auc"],
                 ),
@@ -715,12 +741,12 @@ def plot_fig1_predictive_capacity(data_dir: Path, results_dir: Path) -> Result[P
             alt.layer(
                 base_all.mark_boxplot(size=28, outliers=False, opacity=0.8).encode(
                     x=alt.X("reference_category:N", title="Strategy", sort=cat_order),
-                    y=alt.Y("pancancer_multivariate_auc:Q", title="Pan-Cancer AUC", scale=alt.Scale(domain=[0.50, 0.68])),
+                    y=alt.Y("pancancer_multivariate_auc:Q", title="Pan-Cancer AUC", scale=alt.Scale(domain=dom_pan)),
                     color=alt.Color("reference_category:N", title="Strategy", legend=None),
                 ),
                 base_all.mark_circle(size=25, opacity=0.5, xOffset=8).encode(
                     x=alt.X("reference_category:N", title="Strategy", sort=cat_order),
-                    y=alt.Y("pancancer_multivariate_auc:Q", scale=alt.Scale(domain=[0.50, 0.68])),
+                    y=alt.Y("pancancer_multivariate_auc:Q", scale=alt.Scale(domain=dom_pan)),
                     color=alt.Color("reference_type:N", scale=color_scale, legend=None),
                     tooltip=["reference_type", "resolution", "pancancer_multivariate_auc"],
                 ),
@@ -908,25 +934,32 @@ def plot_fig_sc9_summary_panels_cfi(data_dir: Path, results_dir: Path) -> Result
                 )
             )
 
+        summary_vals = df_full["mean_cohort_multivariate_auc"].to_numpy()
+        dom_summary_base = _auto_auc_domain(summary_vals, pad=0.018, step=0.02)
+        dom_summary_coh = [
+            dom_summary_base[0],
+            round(max(dom_summary_base[1], float(np.nanmax(summary_vals)) + 0.068), 2),
+        ]
+
         panel_a = (
             alt.layer(
                 base.mark_boxplot(size=24, outliers=False, opacity=0.8).encode(
                     x=alt.X("resolution:O", title="Leiden Resolution", axis=alt.Axis(labelAngle=0)),
-                    y=alt.Y("mean_cohort_multivariate_auc:Q", title="Mean Cohort Response AUC", scale=alt.Scale(domain=[0.58, 0.78])),
+                    y=alt.Y("mean_cohort_multivariate_auc:Q", title="LOCO Cohort Meta-AUC", scale=alt.Scale(domain=dom_summary_coh)),
                 ),
                 alt.Chart(df_full_pd).mark_circle(size=34, opacity=0.6).encode(
                     x=alt.X("resolution:O", title="Leiden Resolution", axis=alt.Axis(labelAngle=0)),
                     xOffset="res_jitter:Q",
-                    y=alt.Y("mean_cohort_multivariate_auc:Q", scale=alt.Scale(domain=[0.58, 0.78])),
+                    y=alt.Y("mean_cohort_multivariate_auc:Q", scale=alt.Scale(domain=dom_summary_coh)),
                     color=alt.Color("reference_type:N", title="Reference", scale=color_scale, legend=None),
                     tooltip=["reference_type", "reference_category", "resolution", "mean_cohort_multivariate_auc", "n_clusters"],
                 ),
                 alt.Chart(df_res_summary).mark_line(color="#e41a1c", strokeWidth=2.8, point=alt.OverlayMarkDef(size=55, color="#e41a1c")).encode(
                     x=alt.X("resolution:O", axis=alt.Axis(labelAngle=0)),
-                    y=alt.Y("mean_coh_auc:Q", scale=alt.Scale(domain=[0.58, 0.78])),
+                    y=alt.Y("mean_coh_auc:Q", scale=alt.Scale(domain=dom_summary_coh)),
                 ),
                 make_panel_letter("(a)"),
-                make_panel_stats(r_a_p, r_a_s, x_px=14, y_px=14),
+                make_panel_stats(r_a_p, r_a_s, x_px=12, y_px=8),
             )
             .properties(width=PANEL_W, height=PANEL_H)
         )
@@ -935,21 +968,21 @@ def plot_fig_sc9_summary_panels_cfi(data_dir: Path, results_dir: Path) -> Result
             alt.layer(
                 base.mark_boxplot(size=24, outliers=False, opacity=0.8).encode(
                     x=alt.X("cluster_bin:O", title="Number of Cell States (Regimes)", sort=bin_order, axis=alt.Axis(labelAngle=0)),
-                    y=alt.Y("mean_cohort_multivariate_auc:Q", title=None, scale=alt.Scale(domain=[0.58, 0.78])),
+                    y=alt.Y("mean_cohort_multivariate_auc:Q", title=None, scale=alt.Scale(domain=dom_summary_coh)),
                 ),
                 alt.Chart(df_full_pd).mark_circle(size=34, opacity=0.6).encode(
                     x=alt.X("cluster_bin:O", title="Number of Cell States (Regimes)", sort=bin_order, axis=alt.Axis(labelAngle=0)),
                     xOffset="cluster_jitter:Q",
-                    y=alt.Y("mean_cohort_multivariate_auc:Q", scale=alt.Scale(domain=[0.58, 0.78])),
+                    y=alt.Y("mean_cohort_multivariate_auc:Q", scale=alt.Scale(domain=dom_summary_coh)),
                     color=alt.Color("reference_type:N", scale=color_scale, legend=None),
                     tooltip=["reference_type", "n_clusters", "resolution", "mean_cohort_multivariate_auc"],
                 ),
                 alt.Chart(df_cluster_summary).mark_line(color="#e41a1c", strokeWidth=2.8, point=alt.OverlayMarkDef(size=55, color="#e41a1c")).encode(
                     x=alt.X("cluster_bin:O", sort=bin_order, axis=alt.Axis(labelAngle=0)),
-                    y=alt.Y("mean_coh_auc:Q", scale=alt.Scale(domain=[0.58, 0.78])),
+                    y=alt.Y("mean_coh_auc:Q", scale=alt.Scale(domain=dom_summary_coh)),
                 ),
                 make_panel_letter("(b)"),
-                make_panel_stats(r_b_p, r_b_s, x_px=14, y_px=14),
+                make_panel_stats(r_b_p, r_b_s, x_px=12, y_px=8),
             )
             .properties(width=PANEL_W, height=PANEL_H)
         )
@@ -958,28 +991,28 @@ def plot_fig_sc9_summary_panels_cfi(data_dir: Path, results_dir: Path) -> Result
             alt.layer(
                 base.mark_boxplot(size=24, outliers=False, opacity=0.8).encode(
                     x=alt.X("n_datasets:O", title="Integrated Single-Cell Datasets", axis=alt.Axis(labelAngle=0)),
-                    y=alt.Y("mean_cohort_multivariate_auc:Q", title=None, scale=alt.Scale(domain=[0.58, 0.78])),
+                    y=alt.Y("mean_cohort_multivariate_auc:Q", title=None, scale=alt.Scale(domain=dom_summary_coh)),
                 ),
                 alt.Chart(df_full_pd).mark_circle(size=34, opacity=0.6).encode(
                     x=alt.X("n_datasets:O", title="Integrated Single-Cell Datasets", axis=alt.Axis(labelAngle=0)),
                     xOffset="dataset_jitter:Q",
-                    y=alt.Y("mean_cohort_multivariate_auc:Q", scale=alt.Scale(domain=[0.58, 0.78])),
+                    y=alt.Y("mean_cohort_multivariate_auc:Q", scale=alt.Scale(domain=dom_summary_coh)),
                     color=alt.Color("reference_type:N", scale=color_scale, legend=None),
                     tooltip=["reference_type", "n_datasets", "resolution", "mean_cohort_multivariate_auc"],
                 ),
                 alt.Chart(df_ds_summary).mark_line(color="#e41a1c", strokeWidth=2.8, point=alt.OverlayMarkDef(size=55, color="#e41a1c")).encode(
                     x=alt.X("n_datasets:O", axis=alt.Axis(labelAngle=0)),
-                    y=alt.Y("mean_coh_auc:Q", scale=alt.Scale(domain=[0.58, 0.78])),
+                    y=alt.Y("mean_coh_auc:Q", scale=alt.Scale(domain=dom_summary_coh)),
                 ),
                 make_panel_letter("(c)"),
-                make_panel_stats(r_c_p, r_c_s, x_px=26, y_px=14),
+                make_panel_stats(r_c_p, r_c_s, x_px=12, y_px=8),
             )
             .properties(width=PANEL_W, height=PANEL_H)
         )
 
         row1 = alt.hconcat(panel_a, panel_b, panel_c, spacing=24).resolve_scale(color="shared")
 
-        # Row 2 (Panel d: PR-AUC) & Row 3 (Panel e: ROC-AUC): 90°-rotated 32-biomarker forest plots
+        # Row 2 (Panel d: PR-AUC) & Row 3 (Panel e: ROC-AUC): 9-Trial LOCO DerSimonian-Laird Meta-Analysis across 32 biomarkers
         iatlas_paths = (
             REPO_ROOT / "output/manuscript_pipeline/3e5_integrate_deconvolution_our/iatlas_benchmark_metrics.parquet",
             REPO_ROOT / "output/benchmarks/iatlas_roc_auc/iatlas_benchmark_metrics.parquet",
@@ -989,31 +1022,50 @@ def plot_fig_sc9_summary_panels_cfi(data_dir: Path, results_dir: Path) -> Result
             return Failure(f"iatlas_benchmark_metrics.parquet not found at {iatlas_parquet}")
 
         raw_bench_df = pl.read_parquet(iatlas_parquet)
-        pancan_bench = raw_bench_df.filter(
-            (pl.col("cohort_id") == "PanCancer-Combined")
-            & (pl.col("time_stratum") == "Pre")
+        indiv_bench = raw_bench_df.filter(
+            (pl.col("time_stratum") == "Pre")
             & (pl.col("response_stratum") == "Standard")
-            & (pl.col("pooling_strategy") == "standardized")
+            & (pl.col("pooling_strategy") == "cohort")
+            & (~pl.col("cohort_id").str.ends_with("-Combined"))
         )
-        enr_bench = with_display_labels(pancan_bench)
-        pred_col = "predictor_display" if "predictor_display" in enr_bench.columns else "predictor_name"
-        pr_summary_df = (
-            enr_bench.group_by([pred_col, "category"])
-            .agg(
-                pl.col("pr_auc").mean().alias("pr_mean"),
-                pl.col("pr_auc_ci_lower").mean().alias("pr_lower"),
-                pl.col("pr_auc_ci_upper").mean().alias("pr_upper"),
-                pl.col("roc_auc").mean().alias("roc_mean"),
-                pl.col("roc_auc_ci_lower").mean().alias("roc_lower"),
-                pl.col("roc_auc_ci_upper").mean().alias("roc_upper"),
-                pl.col("baseline_prevalence").mean().alias("baseline_prevalence"),
+        source_bench = (
+            indiv_bench
+            if not indiv_bench.is_empty()
+            else raw_bench_df.filter(
+                (pl.col("cohort_id") == "PanCancer-Combined")
+                & (pl.col("time_stratum") == "Pre")
+                & (pl.col("response_stratum") == "Standard")
+                & (pl.col("pooling_strategy") == "standardized")
             )
-            .sort("pr_mean", descending=True)
         )
+        match summarize_cross_cohort_metrics(with_display_labels(source_bench), method="random_effects"):
+            case Failure(err):
+                return Failure(f"Meta-analytic summary failed: {err}")
+            case Success(meta_bench_df):
+                pr_summary_df = meta_bench_df.sort("pr_mean", descending=True)
+
+        pred_col = "predictor_display"
         predictor_order = pr_summary_df[pred_col].to_list()
-        ref_val_pr = float(pr_summary_df["baseline_prevalence"].mean())
+        # Use canonical 9-trial baseline prevalence (319 / 1015 = 0.3143) from full-coverage RNA predictors
+        full_cov = pr_summary_df.filter(pl.col("n_cohorts") == pr_summary_df["n_cohorts"].max())
+        ref_val_pr = float(full_cov["baseline_prevalence"].mean() if not full_cov.is_empty() else pr_summary_df["baseline_prevalence"].mean())
         ref_val_roc = 0.50
         pr_pd = pr_summary_df.to_pandas()
+
+        pr_dom = _auto_auc_domain(
+            np.concatenate([pr_summary_df["pr_lower"].to_numpy(), pr_summary_df["pr_upper"].to_numpy()]),
+            pad=0.015,
+            step=0.05,
+            include_val=ref_val_pr,
+        )
+        roc_dom = _auto_auc_domain(
+            np.concatenate([pr_summary_df["roc_lower"].to_numpy(), pr_summary_df["roc_upper"].to_numpy()]),
+            pad=0.015,
+            step=0.05,
+            include_val=ref_val_roc,
+        )
+        pr_ticks = [round(v, 2) for v in np.arange(pr_dom[0], pr_dom[1] + 0.001, 0.05)]
+        roc_ticks = [round(v, 2) for v in np.arange(roc_dom[0], roc_dom[1] + 0.001, 0.05)]
 
         cat_domain = ["Cell Deconvolution", "Composite Synergy", "Genomic", "Signature"]
         cat_colors = ["#4c78a8", "#f58518", "#e45756", "#72b7b2"]
@@ -1051,28 +1103,26 @@ def plot_fig_sc9_summary_panels_cfi(data_dir: Path, results_dir: Path) -> Result
         error_bars_pr = base_pr.mark_rule().encode(
             y=alt.Y(
                 "pr_lower:Q",
-                title="Mean PR-AUC (95% CI)",
-                scale=alt.Scale(domain=[0.25, 0.60]),
-                axis=alt.Axis(
-                    values=[0.25, 0.30, 0.35, 0.40, 0.45, 0.50, 0.55, 0.60],
-                ),
+                title="Meta-Analytic PR-AUC (95% CI)",
+                scale=alt.Scale(domain=pr_dom),
+                axis=alt.Axis(values=pr_ticks),
             ),
             y2="pr_upper:Q",
             strokeWidth=alt.condition(is_our_pred, alt.value(3.0), alt.value(2.2)),
         )
 
         points_pr = base_pr.mark_point(filled=True, opacity=1.0).encode(
-            y=alt.Y("pr_mean:Q", scale=alt.Scale(domain=[0.25, 0.60])),
+            y=alt.Y("pr_mean:Q", scale=alt.Scale(domain=pr_dom)),
             size=alt.condition(is_our_pred, alt.value(125), alt.value(80)),
             stroke=alt.condition(is_our_pred, alt.value("#0F172A"), alt.value("transparent")),
             strokeWidth=alt.condition(is_our_pred, alt.value(1.2), alt.value(0.0)),
-            tooltip=[pred_col, "category", "pr_mean", "pr_lower", "pr_upper"],
+            tooltip=[pred_col, "category", "pr_mean", "pr_lower", "pr_upper", "n_cohorts"],
         )
 
         ref_line_pr = (
             alt.Chart(pd.DataFrame({"y": [ref_val_pr]}))
             .mark_rule(strokeDash=[4, 4], color="#64748B", strokeWidth=1.5)
-            .encode(y=alt.Y("y:Q", scale=alt.Scale(domain=[0.25, 0.60])))
+            .encode(y=alt.Y("y:Q", scale=alt.Scale(domain=pr_dom)))
         )
 
         panel_d = (
@@ -1102,28 +1152,26 @@ def plot_fig_sc9_summary_panels_cfi(data_dir: Path, results_dir: Path) -> Result
         error_bars_roc = base_roc.mark_rule().encode(
             y=alt.Y(
                 "roc_lower:Q",
-                title="Mean ROC-AUC (95% CI)",
-                scale=alt.Scale(domain=[0.45, 0.80]),
-                axis=alt.Axis(
-                    values=[0.45, 0.50, 0.55, 0.60, 0.65, 0.70, 0.75, 0.80],
-                ),
+                title="Meta-Analytic ROC-AUC (95% CI)",
+                scale=alt.Scale(domain=roc_dom),
+                axis=alt.Axis(values=roc_ticks),
             ),
             y2="roc_upper:Q",
             strokeWidth=alt.condition(is_our_pred, alt.value(3.0), alt.value(2.2)),
         )
 
         points_roc = base_roc.mark_point(filled=True, opacity=1.0).encode(
-            y=alt.Y("roc_mean:Q", scale=alt.Scale(domain=[0.45, 0.80])),
+            y=alt.Y("roc_mean:Q", scale=alt.Scale(domain=roc_dom)),
             size=alt.condition(is_our_pred, alt.value(125), alt.value(80)),
             stroke=alt.condition(is_our_pred, alt.value("#0F172A"), alt.value("transparent")),
             strokeWidth=alt.condition(is_our_pred, alt.value(1.2), alt.value(0.0)),
-            tooltip=[pred_col, "category", "roc_mean", "roc_lower", "roc_upper"],
+            tooltip=[pred_col, "category", "roc_mean", "roc_lower", "roc_upper", "n_cohorts"],
         )
 
         ref_line_roc = (
             alt.Chart(pd.DataFrame({"y": [ref_val_roc]}))
             .mark_rule(strokeDash=[4, 4], color="#64748B", strokeWidth=1.5)
-            .encode(y=alt.Y("y:Q", scale=alt.Scale(domain=[0.45, 0.80])))
+            .encode(y=alt.Y("y:Q", scale=alt.Scale(domain=roc_dom)))
         )
 
         panel_e = (
@@ -1231,6 +1279,7 @@ def plot_fig3_reference_selection_decision_framework(data_dir: Path, results_dir
             df = df.with_columns(pl.lit(1.0).alias("subsample_fraction"))
 
         df_full = df.filter(pl.col("reference_category") != "Cell-Subsample")
+        dom_coh = _auto_auc_domain(df_full["mean_cohort_multivariate_auc"].to_numpy(), pad=0.02, step=0.02)
 
         cat_order = ["Single Dataset", "Criteria-Combined", "Random-Combined"]
 
@@ -1239,21 +1288,24 @@ def plot_fig3_reference_selection_decision_framework(data_dir: Path, results_dir
             df_full.group_by(["reference_category", "resolution"])
             .agg(pl.col("mean_cohort_multivariate_auc").mean().alias("mean_cohort_auc"))
             .sort(["reference_category", "resolution"])
+            .with_columns(pl.col("resolution").map_elements(lambda r: f"{r:.2f}".rstrip("0").rstrip("."), return_dtype=pl.String).alias("res_label"))
             .to_pandas()
         )
-        grid_base = alt.Chart(grid_df)
+        res_label_order = ["0.25", "0.5", "0.75", "1", "1.25", "1.5", "1.75", "2"]
+        grid_dom = _auto_auc_domain(grid_df["mean_cohort_auc"].to_numpy(), pad=0.01, step=0.02)
+        grid_mid = 0.5 * (grid_dom[0] + grid_dom[1])
+        grid_base = alt.Chart(grid_df).encode(
+            x=alt.X("res_label:O", title="Leiden Resolution", sort=res_label_order, axis=alt.Axis(labelAngle=0), scale=alt.Scale(type="band", paddingInner=0.04, paddingOuter=0.02)),
+            y=alt.Y("reference_category:N", title="Strategy", sort=cat_order, scale=alt.Scale(type="band", paddingInner=0.04, paddingOuter=0.02)),
+        )
         panel_a = (
             alt.layer(
                 grid_base.mark_rect().encode(
-                    x=alt.X("resolution:O", title="Leiden Resolution", axis=alt.Axis(labelAngle=0)),
-                    y=alt.Y("reference_category:N", title="Strategy", sort=cat_order),
-                    color=alt.Color("mean_cohort_auc:Q", title="Cohort AUC", scale=alt.Scale(scheme="viridis", domain=[0.60, 0.74])),
+                    color=alt.Color("mean_cohort_auc:Q", title="Cohort AUC", scale=alt.Scale(scheme="viridis", domain=grid_dom)),
                 ),
-                grid_base.mark_text(baseline="middle", fontSize=13, fontWeight="bold").encode(
-                    x="resolution:O",
-                    y=alt.Y("reference_category:N", sort=cat_order),
-                    text=alt.Text("mean_cohort_auc:Q", format=".3f"),
-                    color=alt.condition(alt.datum.mean_cohort_auc > 0.69, alt.value("white"), alt.value("black")),
+                grid_base.mark_text(baseline="middle", fontSize=11, fontWeight="bold").encode(
+                    text=alt.Text("mean_cohort_auc:Q", format=".2f"),
+                    color=alt.condition(alt.datum.mean_cohort_auc > grid_mid, alt.value("#0F172A"), alt.value("#FFFFFF")),
                 ),
             )
             .properties(title=["Strategy × Resolution", "Cohort-Averaged AUC Grid"], width=PANEL_W_2COL, height=PANEL_H_2COL)
@@ -1268,7 +1320,7 @@ def plot_fig3_reference_selection_decision_framework(data_dir: Path, results_dir
             alt.layer(
                 alt.Chart(df_full_pd).mark_circle(size=40, opacity=0.45).encode(
                     x=alt.X("condition_number:Q", title="Signature Condition Number (κ, log scale)", scale=alt.Scale(type="log", domain=[1.5, 120])),
-                    y=alt.Y("mean_cohort_multivariate_auc:Q", title="Mean Cohort Response AUC", scale=alt.Scale(domain=[0.58, 0.78])),
+                    y=alt.Y("mean_cohort_multivariate_auc:Q", title="Mean Cohort Response AUC", scale=alt.Scale(domain=dom_coh)),
                     color=alt.Color("reference_category:N", title="Strategy", sort=cat_order),
                     tooltip=["reference_type", "resolution", "condition_number", "mean_cohort_multivariate_auc"],
                 ),
@@ -1308,19 +1360,18 @@ def plot_fig3_reference_selection_decision_framework(data_dir: Path, results_dir
             )
             .to_pandas()
         )
-        c_base = alt.Chart(top10_melt)
+        c_base = alt.Chart(top10_melt).encode(
+            x=alt.X("cohort:N", title="Bulk ICB Cohort", axis=alt.Axis(labelAngle=-35), scale=alt.Scale(type="band", paddingInner=0.04, paddingOuter=0.02)),
+            y=alt.Y("config_label:N", title="Reference Configuration", sort=config_order, axis=alt.Axis(labelLimit=260), scale=alt.Scale(type="band", paddingInner=0.04, paddingOuter=0.02)),
+        )
         panel_c = (
             alt.layer(
                 c_base.mark_rect().encode(
-                    x=alt.X("cohort:N", title="Bulk ICB Cohort", axis=alt.Axis(labelAngle=0)),
-                    y=alt.Y("config_label:N", title="Reference Configuration", sort=config_order),
                     color=alt.Color("auc:Q", title="Cohort AUC", scale=alt.Scale(scheme="plasma", domain=[0.45, 0.90])),
                 ),
                 c_base.mark_text(baseline="middle", fontSize=11, fontWeight="bold").encode(
-                    x="cohort:N",
-                    y=alt.Y("config_label:N", sort=config_order),
                     text=alt.Text("auc:Q", format=".2f"),
-                    color=alt.condition(alt.datum.auc > 0.70, alt.value("white"), alt.value("black")),
+                    color=alt.condition(alt.datum.auc > 0.68, alt.value("#0F172A"), alt.value("#FFFFFF")),
                 ),
             )
             .properties(title=["Multi-Cohort Generalizability", "Top 10 Reference Models across 9 Cohorts"], width=PANEL_W_2COL, height=PANEL_H_2COL)
@@ -1340,18 +1391,18 @@ def plot_fig3_reference_selection_decision_framework(data_dir: Path, results_dir
             alt.layer(
                 alt.Chart(df_full_pd).mark_boxplot(size=22, outliers=False, opacity=0.8).encode(
                     x=alt.X("n_datasets:O", title="Integrated Single-Cell Datasets (K)", axis=alt.Axis(labelAngle=0)),
-                    y=alt.Y("mean_cohort_multivariate_auc:Q", title="Mean Cohort Response AUC", scale=alt.Scale(domain=[0.58, 0.78])),
+                    y=alt.Y("mean_cohort_multivariate_auc:Q", title="Mean Cohort Response AUC", scale=alt.Scale(domain=dom_coh)),
                 ),
                 alt.Chart(df_full_pd).mark_circle(size=32, opacity=0.55).encode(
                     x=alt.X("n_datasets:O", title="Integrated Single-Cell Datasets (K)", axis=alt.Axis(labelAngle=0)),
                     xOffset="ds_jitter:Q",
-                    y=alt.Y("mean_cohort_multivariate_auc:Q", scale=alt.Scale(domain=[0.58, 0.78])),
+                    y=alt.Y("mean_cohort_multivariate_auc:Q", scale=alt.Scale(domain=dom_coh)),
                     color=alt.Color("reference_category:N", title="Strategy", sort=cat_order, legend=None),
                     tooltip=["reference_type", "n_datasets", "resolution", "mean_cohort_multivariate_auc"],
                 ),
                 alt.Chart(df_ds_summary).mark_line(color="#e41a1c", strokeWidth=2.5, point=alt.OverlayMarkDef(size=50, color="#e41a1c")).encode(
                     x=alt.X("n_datasets:O", axis=alt.Axis(labelAngle=0)),
-                    y=alt.Y("mean_coh_auc:Q", scale=alt.Scale(domain=[0.58, 0.78])),
+                    y=alt.Y("mean_coh_auc:Q", scale=alt.Scale(domain=dom_coh)),
                 ),
             )
             .properties(title=["Cohort Diversity Scaling", f3_d_p, f3_d_s], width=PANEL_W_2COL, height=PANEL_H_2COL)
@@ -1384,20 +1435,24 @@ def plot_fig3_reference_selection_decision_framework(data_dir: Path, results_dir
 def plot_fig4_winning_classifier_biomarker_drivers(data_dir: Path, results_dir: Path) -> Result[Path, str]:
     """Figure 4: Winning classifier biomarker drivers (odds ratios and Milo DA concordance)."""
     # Select winning model: all_9_combined_res0.75
-    lr_file = data_dir.parent / "03_logistic_regression" / "logistic_regression_results_all_9_combined_res0.75.parquet"
-    milo_file = data_dir.parent / "04_milopy" / "milopy_cell_state_da_all_resolutions.parquet"
-    mg_file = data_dir.parent / "01_references" / "reference_marker_genes_all_9_combined_res0.75.parquet"
-    deconv_file = data_dir.parent / "02_deconvolution" / "deconv_fractions_all_9_combined_res0.75.parquet"
+    def _find_sc9_subfile(rel_subpath: str, base_parent: Path) -> Path:
+        for root_cand in (
+            base_parent,
+            REPO_ROOT / "output/sc9_milo_deconv_validation",
+            REPO_ROOT / "data/output/sc9_milo_deconv_validation",
+        ):
+            cand = root_cand / rel_subpath
+            if cand.exists():
+                return cand
+        return base_parent / rel_subpath
+
+    lr_file = _find_sc9_subfile("03_logistic_regression/logistic_regression_results_all_9_combined_res0.75.parquet", data_dir.parent)
+    milo_file = _find_sc9_subfile("04_milopy/milopy_cell_state_da_all_resolutions.parquet", data_dir.parent)
+    mg_file = _find_sc9_subfile("01_references/reference_marker_genes_all_9_combined_res0.75.parquet", data_dir.parent)
+    deconv_file = _find_sc9_subfile("02_deconvolution/deconv_fractions_all_9_combined_res0.75.parquet", data_dir.parent)
 
     if not lr_file.exists():
-        fallback_lr = Path("output/sc9_milo_deconv_validation/03_logistic_regression/logistic_regression_results_all_9_combined_res0.75.parquet")
-        if fallback_lr.exists():
-            lr_file = fallback_lr
-            milo_file = Path("output/sc9_milo_deconv_validation/04_milopy/milopy_cell_state_da_all_resolutions.parquet")
-            mg_file = Path("output/sc9_milo_deconv_validation/01_references/reference_marker_genes_all_9_combined_res0.75.parquet")
-            deconv_file = Path("output/sc9_milo_deconv_validation/02_deconvolution/deconv_fractions_all_9_combined_res0.75.parquet")
-        else:
-            return Failure(f"Required logistic regression file not found: {lr_file}")
+        return Failure(f"Required logistic regression file not found: {lr_file}")
 
     try:
         lr = pl.read_parquet(lr_file).filter(pl.col("stratum") == "Melanoma")
@@ -1477,7 +1532,7 @@ def plot_fig4_winning_classifier_biomarker_drivers(data_dir: Path, results_dir: 
                 chart_base.mark_circle(size=80, opacity=1.0).encode(
                     y=alt.Y("label:N", sort=label_order),
                     x=alt.X("or_sd:Q", scale=alt.Scale(type="log", domain=[0.05, 20.0])),
-                    color=alt.Color("sig_category:N", title="Association", scale=color_scale, legend=alt.Legend(orient="bottom", direction="vertical")),
+                    color=alt.Color("sig_category:N", title="Association", scale=color_scale, legend=alt.Legend(orient="bottom", direction="vertical", labelLimit=320)),
                     tooltip=["label", "or_sd", "or_ci_lower", "or_ci_upper", "p_value"],
                 ),
             )
@@ -1566,6 +1621,8 @@ def plot_fig5_selected_cohort_auc(data_dir: Path, results_dir: Path) -> Result[P
     try:
         df = pl.read_parquet(bench_file)
         df_full = df.filter(pl.col("reference_category") != "Cell-Subsample")
+        dom_coh_base = _auto_auc_domain(df_full["mean_cohort_multivariate_auc"].to_numpy(), pad=0.02, step=0.02)
+        dom_coh = [dom_coh_base[0], round(max(dom_coh_base[1], float(df_full["mean_cohort_multivariate_auc"].max()) + 0.06), 2)]
         cat_order = ["Single Dataset", "Criteria-Combined", "Random-Combined"]
         colors = ["#4c78a8", "#f58518", "#54a24b"]
         color_scale = alt.Scale(domain=cat_order, range=colors)
@@ -1575,7 +1632,7 @@ def plot_fig5_selected_cohort_auc(data_dir: Path, results_dir: Path) -> Result[P
         trend_records = []
         x_grid = np.linspace(0.25, 2.0, 50)
 
-        for cat in cat_order:
+        for idx_c, cat in enumerate(cat_order):
             sub = df_full.filter(pl.col("reference_category") == cat)
             x = sub["resolution"].to_numpy()
             y = sub["mean_cohort_multivariate_auc"].to_numpy()
@@ -1590,8 +1647,7 @@ def plot_fig5_selected_cohort_auc(data_dir: Path, results_dir: Path) -> Result[P
                 "rvalue": res.rvalue,
                 "pvalue": res.pvalue,
                 "stat_label": stat_label,
-                "end_x": 2.0,
-                "end_y": float(res.slope * 2.0 + res.intercept),
+                "y_px": 10.0 + idx_c * 16.0,
             })
 
             for xg in x_grid:
@@ -1611,13 +1667,13 @@ def plot_fig5_selected_cohort_auc(data_dir: Path, results_dir: Path) -> Result[P
         all_p_str = f"p = {res_all.pvalue:.1e}" if res_all.pvalue < 0.001 else f"p = {res_all.pvalue:.3f}"
         f5_a_p, f5_a_s = get_panel_corr_lines(x_all, y_all)
 
-        # Panel A: Trajectories + Regression Slopes + Slope Text Annotations
+        # Panel A: Trajectories + Regression Slopes + Stacked Top-Right Slope Annotations
         raw_chart = (
             alt.Chart(df_full.to_pandas())
             .mark_line(point=alt.OverlayMarkDef(size=25, opacity=0.35), strokeWidth=1.0, opacity=0.25)
             .encode(
                 x=alt.X("resolution:Q", title="Leiden Resolution", axis=alt.Axis(tickMinStep=0.25)),
-                y=alt.Y("mean_cohort_multivariate_auc:Q", title="Mean Cohort Response AUC", scale=alt.Scale(domain=[0.58, 0.78])),
+                y=alt.Y("mean_cohort_multivariate_auc:Q", title="Mean Cohort Response AUC", scale=alt.Scale(domain=dom_coh)),
                 color=alt.Color("reference_category:N", title="Strategy", scale=color_scale, legend=None),
                 detail="reference_type:N",
                 tooltip=["reference_type", "reference_category", "resolution", "mean_cohort_multivariate_auc"],
@@ -1629,17 +1685,17 @@ def plot_fig5_selected_cohort_auc(data_dir: Path, results_dir: Path) -> Result[P
             .mark_line(strokeWidth=3.2)
             .encode(
                 x="resolution:Q",
-                y=alt.Y("mean_cohort_multivariate_auc:Q", scale=alt.Scale(domain=[0.58, 0.78])),
+                y=alt.Y("mean_cohort_multivariate_auc:Q", scale=alt.Scale(domain=dom_coh)),
                 color=alt.Color("reference_category:N", scale=color_scale, legend=None),
             )
         )
 
         text_annotations = (
             alt.Chart(df_stats)
-            .mark_text(align="right", dx=-8, dy=-6, fontSize=11, fontWeight="bold")
+            .mark_text(align="right", baseline="top", fontSize=11, fontWeight="bold")
             .encode(
-                x="end_x:Q",
-                y=alt.Y("end_y:Q", scale=alt.Scale(domain=[0.58, 0.78])),
+                x=alt.value(PANEL_W_2COL - 8),
+                y=alt.Y("y_px:Q", scale=None),
                 text="stat_label:N",
                 color=alt.Color("reference_category:N", scale=color_scale, legend=None),
             )
