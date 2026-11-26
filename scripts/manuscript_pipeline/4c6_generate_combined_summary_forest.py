@@ -81,25 +81,35 @@ def main() -> None:
     print(f"Loading benchmark metrics from: {parquet_path}")
     raw_df = pl.read_parquet(parquet_path)
 
-    # Filter to pan-cancer standardized pre-treatment benchmark stratum
-    pancan_df = raw_df.filter(
-        (pl.col("cohort_id") == "PanCancer-Combined")
-        & (pl.col("time_stratum") == "Pre")
+    # Filter strictly to the 9 non-overlapping individual held-out LOCO trial rows (DerSimonian-Laird meta-analysis)
+    indiv_df = raw_df.filter(
+        (pl.col("time_stratum") == "Pre")
         & (pl.col("response_stratum") == "Standard")
-        & (pl.col("pooling_strategy") == "standardized")
+        & (pl.col("pooling_strategy") == "cohort")
+        & (~pl.col("cohort_id").str.ends_with("-Combined"))
+    )
+    pancan_df = (
+        indiv_df
+        if not indiv_df.is_empty()
+        else raw_df.filter(
+            (pl.col("cohort_id") == "PanCancer-Combined")
+            & (pl.col("time_stratum") == "Pre")
+            & (pl.col("response_stratum") == "Standard")
+            & (pl.col("pooling_strategy") == "standardized")
+        )
     )
 
     if pancan_df.is_empty():
-        print("Error: No PanCancer-Combined Pre_Standard standardized records found.", file=sys.stderr)
+        print("Error: No Pre_Standard benchmark records found.", file=sys.stderr)
         sys.exit(1)
 
     print(f"Creating combined two-panel forest plot (sort_by={args.sort}, panel_width={args.panel_width})...")
     plot_result = create_combined_summary_forest_plot(
         pancan_df,
-        title="Pan-Cancer Meta-Analytic ICB Response Performance Across 32 Biomarkers",
+        title="Pan-Cancer LOCO Meta-Analytic ICB Response Performance Across 32 Biomarkers",
         panel_width=args.panel_width,
-        roc_domain=[0.45, 0.80],
-        pr_domain=[0.25, 0.60],
+        roc_domain=[0.42, 0.78],
+        pr_domain=[0.22, 0.58],
         sort_by=args.sort,
         spacing=15,
     )

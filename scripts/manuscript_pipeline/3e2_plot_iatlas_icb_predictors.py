@@ -189,21 +189,27 @@ def plot_baseline_figures(
                 min_font_size=10.0,
             )
 
-    if not pre_std_primary.is_empty():
+    pre_std_indiv = pre_std_primary.filter(
+        (pl.col("pooling_strategy") == "cohort")
+        & (~pl.col("cohort_id").str.ends_with("-Combined"))
+    )
+    forest_source_df = pre_std_indiv if not pre_std_indiv.is_empty() else pre_std_primary
+
+    if not forest_source_df.is_empty():
         _export_svg(
             create_summary_forest_plot(
-                pre_std_primary,
+                forest_source_df,
                 metric="roc_auc",
-                title="Cross-Cohort Predictor Performance (Mean ROC-AUC ± 95% CI)",
+                title="Cross-Cohort LOCO Predictor Performance (Meta-Analytic ROC-AUC ± 95% CI)",
             ),
             output_dir / "fig_forest_summary_pre_standard.svg",
             "Predictor ROC-AUC forest plot",
         )
         _export_svg(
             create_summary_forest_plot(
-                pre_std_primary,
+                forest_source_df,
                 metric="pr_auc",
-                title="Cross-Cohort Predictor Performance (Mean PR-AUC ± 95% CI)",
+                title="Cross-Cohort LOCO Predictor Performance (Meta-Analytic PR-AUC ± 95% CI)",
             ),
             output_dir / "fig_forest_summary_prauc_pre_standard.svg",
             "Predictor PR-AUC forest plot",

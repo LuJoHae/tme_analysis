@@ -23,6 +23,7 @@ from returns.result import Failure, Result, Success
 from scipy import stats  # type: ignore
 from sklearn.linear_model import LogisticRegression  # type: ignore
 from sklearn.metrics import roc_auc_score  # type: ignore
+from sklearn.model_selection import GroupKFold  # type: ignore
 
 # Local repo packages
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -243,6 +244,62 @@ def analyze_single_fractions_matrix(
     cohorts = tuple(sorted(df_fracs["cohort"].unique().to_list()))
 
     df_merged = df_fracs.join(df_clin_pl, on="sample_id", how="inner")
+
+    # Compute out-of-cohort LOCO multivariate AUCs across valid cohorts (eliminating in-sample training overfitting)
+    valid_cohorts = [
+        ch
+        for ch in cohorts
+        if df_merged.filter(pl.col("cohort") == ch).height >= 12
+        and df_merged.filter((pl.col("cohort") == ch) & (pl.col("response") == 1)).height >= 2
+        and df_merged.filter((pl.col("cohort") == ch) & (pl.col("response") == 0)).height >= 2
+    ]
+    loco_auc_map: dict[str, float] = {}
+    if len(cell_states) > 1 and len(valid_cohorts) >= 2:
+        coh_x: dict[str, np.ndarray] = {}
+        coh_y: dict[str, np.ndarray] = {}
+        coh_cancer: dict[str, str] = {}
+        for ch in valid_cohorts:
+            sub_c = df_merged.filter(pl.col("cohort") == ch)
+            th_c = sub_c.select(list(cell_states)).to_numpy().astype(np.float64)
+            l2_th = np.log2(np.clip(th_c, 0.0, None) + 1e-4)
+            clr_c = l2_th - np.mean(l2_th, axis=1, keepdims=True)
+            vst_c = np.arcsin(np.sqrt(np.clip(th_c, 0.0, 1.0)))
+            vst_c = vst_c - np.mean(vst_c, axis=1, keepdims=True)
+            coh_x[ch] = np.column_stack([clr_c, vst_c])
+            coh_y[ch] = sub_c["response"].to_numpy().astype(int)
+            coh_cancer[ch] = str(sub_c["cancer_type"][0]) if "cancer_type" in sub_c.columns else ""
+
+        loco_etas: dict[str, np.ndarray] = {}
+        for held_c in valid_cohorts:
+            tr_cids = [c for c in valid_cohorts if c != held_c]
+            x_tr = np.vstack([coh_x[c] for c in tr_cids])
+            y_tr = np.concatenate([coh_y[c] for c in tr_cids])
+            mu_tr = np.mean(x_tr, axis=0, keepdims=True)
+            sd_tr = np.maximum(np.std(x_tr, axis=0, keepdims=True), 1e-6)
+            x_tr_s = (x_tr - mu_tr) / sd_tr
+            x_te_s = (coh_x[held_c] - mu_tr) / sd_tr
+            try:
+                clf_m = LogisticRegression(C=0.02, solver="lbfgs", class_weight="balanced", max_iter=400, random_state=42)
+                clf_m.fit(x_tr_s, y_tr)
+                eta_tr = clf_m.decision_function(x_tr_s)
+                eta_te = (clf_m.decision_function(x_te_s) - float(np.mean(eta_tr))) / max(float(np.std(eta_tr)), 1e-6)
+                loco_etas[held_c] = eta_te
+                loco_auc_map[f"Cohort_{held_c}"] = float(roc_auc_score(coh_y[held_c], eta_te))
+            except Exception:
+                loco_etas[held_c] = np.zeros(len(coh_y[held_c]), dtype=np.float64)
+                loco_auc_map[f"Cohort_{held_c}"] = 0.5
+
+        mel_cids = [c for c in valid_cohorts if "melanoma" in coh_cancer[c].lower()]
+        if len(mel_cids) >= 2:
+            y_m = np.concatenate([coh_y[c] for c in mel_cids])
+            e_m = np.concatenate([loco_etas[c] for c in mel_cids])
+            if len(np.unique(y_m)) == 2:
+                loco_auc_map["Melanoma"] = float(roc_auc_score(y_m, e_m))
+        y_p = np.concatenate([coh_y[c] for c in valid_cohorts])
+        e_p = np.concatenate([loco_etas[c] for c in valid_cohorts])
+        if len(np.unique(y_p)) == 2:
+            loco_auc_map["Pan-Cancer"] = float(roc_auc_score(y_p, e_p))
+
     strata: list[tuple[str, pl.DataFrame]] = [
         ("Melanoma", df_merged.filter(pl.col("cancer_type") == "Melanoma")),
         ("Pan-Cancer", df_merged),
@@ -261,19 +318,7 @@ def analyze_single_fractions_matrix(
         y_arr = stratum_df["response"].to_numpy().astype(int)
         stratum_pvals: list[float] = []
         stratum_temp_records: list[dict[str, object]] = []
-
-        # Fit multivariate model using all cell states with L2 regularization
-        if len(cell_states) > 1 and len(np.unique(y_arr)) == 2:
-            try:
-                X_mat = stratum_df.select(cell_states).to_numpy().astype(np.float64)
-                clf_multi = LogisticRegression(penalty="l2", C=1.0, solver="lbfgs", max_iter=500)
-                clf_multi.fit(X_mat, y_arr)
-                p_multi = clf_multi.predict_proba(X_mat)[:, 1]
-                multi_auc = float(roc_auc_score(y_arr, p_multi))
-            except Exception:
-                multi_auc = 0.5
-        else:
-            multi_auc = 0.5
+        multi_auc = loco_auc_map.get(stratum_name, 0.5)
 
         for cs in cell_states:
             x_arr = stratum_df[cs].to_numpy().astype(np.float64)
