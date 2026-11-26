@@ -104,3 +104,52 @@ class SynergyConfig(BaseModel):
     tmb_weight: float = 0.5
     enable_antigen_presentation_gating: bool = True
     gating_genes: tuple[str, ...] = ("B2M", "JAK1", "JAK2")
+
+
+class FittedSignatureReference(BaseModel):
+    """Frozen out-of-cohort training statistics for zero-leakage LOCO signature projection."""
+    model_config = ConfigDict(frozen=True)
+
+    gene_log2_means: Mapping[str, float]
+    gene_log2_stds: Mapping[str, float]
+    messina_genes: tuple[str, ...]
+    messina_pc1_weights: tuple[float, ...]
+    messina_sign: float = 1.0
+    tide_ctl_mean: float = 0.0
+    tide_ctl_std: float = 1.0
+    tide_excl_mean: float = 0.0
+    tide_excl_std: float = 1.0
+    tmb_log10_mean: float = 0.0
+    tmb_log10_std: float = 1.0
+    rna_score_means: Mapping[str, float] = {}
+    rna_score_stds: Mapping[str, float] = {}
+    ap_gating_floors: Mapping[str, float] = {}
+
+
+def slice_cohort_to_samples(
+    cohort: MultiOmicCohort,
+    sample_ids: Sequence[str],
+) -> MultiOmicCohort:
+    """Purely slice all modalities of a MultiOmicCohort to an explicit subset of sample_ids."""
+    allowed = set(sample_ids)
+    kept_ids = tuple(sid for sid in cohort.sample_ids if sid in allowed)
+    kept_list = list(kept_ids)
+
+    return MultiOmicCohort(
+        cohort_id=cohort.cohort_id,
+        cancer_type=cohort.cancer_type,
+        sample_ids=kept_ids,
+        expression_tpm=cohort.expression_tpm.filter(pl.col("sample_id").is_in(kept_list)),
+        clinical_annotations=cohort.clinical_annotations.filter(
+            pl.col("sample_id").is_in(kept_list)
+        ),
+        tmb_scores=cohort.tmb_scores.map(
+            lambda df: df.filter(pl.col("sample_id").is_in(kept_list))
+        ),
+        driver_mutations=cohort.driver_mutations.map(
+            lambda df: df.filter(pl.col("sample_id").is_in(kept_list))
+        ),
+        cna_scores=cohort.cna_scores.map(
+            lambda df: df.filter(pl.col("sample_id").is_in(kept_list))
+        ),
+    )

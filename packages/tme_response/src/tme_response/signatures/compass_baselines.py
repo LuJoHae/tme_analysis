@@ -13,12 +13,14 @@ Implements 22 baseline predictors as pure functions returning Result[PredictionR
 
 from __future__ import annotations
 
+from typing import Mapping
 import numpy as np
 import polars as pl
+from returns.maybe import Maybe, Nothing, Some
 from returns.result import Failure, Result, Success
 from sklearn.decomposition import PCA
 
-from ..schemas import MultiOmicCohort, PredictionResult
+from ..schemas import FittedSignatureReference, MultiOmicCohort, PredictionResult
 from ..types import PredictorCategory
 
 # ==============================================================================
@@ -195,8 +197,9 @@ def _compute_standardized_z_score(
     cohort: MultiOmicCohort,
     genes: tuple[str, ...],
     predictor_name: str,
-    weights: dict[str, float] | None = None,
+    weights: Maybe[Mapping[str, float]] = Nothing,
     min_fraction: float = 0.4,
+    reference: Maybe[FittedSignatureReference] = Nothing,
 ) -> Result[PredictionResult, str]:
     """Pure helper to calculate standardized z-score mean or weighted sum across genes."""
     try:
@@ -211,14 +214,21 @@ def _compute_standardized_z_score(
                 f"{len(available)}/{len(genes)} (min required: {min_required})."
             )
 
-        # Standardize each gene column across cohort samples
+        # Standardize each gene column using training reference if provided, else within-cohort
         z_exprs = []
         weight_vals = []
         for g in available:
             log_col = (pl.col(g) + 1.0).log(base=2)
-            z_col = (log_col - log_col.mean()) / log_col.std(ddof=0)
+            match reference:
+                case Some(ref):
+                    mu_g = ref.gene_log2_means.get(g, 0.0)
+                    sd_g = ref.gene_log2_stds.get(g, 1.0)
+                    denom = sd_g if sd_g > 1e-9 else 1.0
+                    z_col = (log_col - mu_g) / denom
+                case _:
+                    z_col = (log_col - log_col.mean()) / log_col.std(ddof=0)
             z_filled = z_col.fill_nan(0.0)
-            w = weights.get(g, 1.0) if weights is not None else 1.0
+            w = weights.map(lambda wm: wm.get(g, 1.0)).value_or(1.0)
             z_exprs.append(z_filled * w)
             weight_vals.append(w)
 
@@ -226,7 +236,11 @@ def _compute_standardized_z_score(
         for z in z_exprs[1:]:
             sum_z = sum_z + z
 
-        total_weight = sum(weight_vals) if weights is None else 1.0
+        match weights:
+            case Some(_):
+                total_weight = 1.0
+            case _:
+                total_weight = float(sum(weight_vals))
         final_score = sum_z / float(total_weight) if total_weight != 0.0 else sum_z
 
         res_df = expr.select([
@@ -411,17 +425,24 @@ def compute_roh_is_score(cohort: MultiOmicCohort) -> Result[PredictionResult, st
     )
 
 
-def compute_wu_mias_score(cohort: MultiOmicCohort) -> Result[PredictionResult, str]:
+def compute_wu_mias_score(
+    cohort: MultiOmicCohort,
+    reference: Maybe[FittedSignatureReference] = Nothing,
+) -> Result[PredictionResult, str]:
     """Wu et al. 2022 MHC-I Association Immunoscore (MIAS) standardized z-score mean."""
     return _compute_standardized_z_score(
         cohort,
         WU_MIAS_GENES,
         predictor_name="Wu_MIAS",
         min_fraction=0.4,
+        reference=reference,
     )
 
 
-def compute_cristescu_gep_score(cohort: MultiOmicCohort) -> Result[PredictionResult, str]:
+def compute_cristescu_gep_score(
+    cohort: MultiOmicCohort,
+    reference: Maybe[FittedSignatureReference] = Nothing,
+) -> Result[PredictionResult, str]:
     """Cristescu et al. 2018 T-cell inflamed GEP weighted standardized sum."""
     expr = cohort.expression_tpm
     cols = set(expr.columns)
@@ -434,8 +455,9 @@ def compute_cristescu_gep_score(cohort: MultiOmicCohort) -> Result[PredictionRes
         cohort,
         tuple(weights.keys()),
         predictor_name="Cristescu_GEP",
-        weights=weights,
+        weights=Some(weights),
         min_fraction=0.4,
+        reference=reference,
     )
 
 
@@ -449,40 +471,79 @@ def compute_kong_netbio_score(cohort: MultiOmicCohort) -> Result[PredictionResul
     )
 
 
-def compute_messina_cks_score(cohort: MultiOmicCohort) -> Result[PredictionResult, str]:
+def compute_messina_cks_score(
+    cohort: MultiOmicCohort,
+    reference: Maybe[FittedSignatureReference] = Nothing,
+) -> Result[PredictionResult, str]:
     """Messina et al. 2012 12-Chemokine Signature (CKS) via PCA Component 1.
 
-    Sign is oriented to positively correlate with CXCL9/CXCL10 so higher score denotes response.
+    When `reference` is `Some(ref)`, projects onto the training-fitted PC1 loading vector
+    using training chemokine means/stds and orientation sign (zero test-cohort PCA fitting).
     """
     try:
         expr = cohort.expression_tpm
         cols = set(expr.columns)
-        available = [g for g in MESSINA_CKS_GENES if g in cols]
 
-        if len(available) < 4:
-            return Failure(
-                f"Too few Messina CKS chemokines available in {cohort.cohort_id}: "
-                f"{len(available)}/{len(MESSINA_CKS_GENES)}."
-            )
+        match reference:
+            case Some(ref) if len(ref.messina_genes) >= 4:
+                avail_pairs = [
+                    (g, w)
+                    for g, w in zip(ref.messina_genes, ref.messina_pc1_weights)
+                    if g in cols
+                ]
+                if len(avail_pairs) < 4:
+                    return Failure(
+                        f"Too few reference Messina CKS chemokines available in {cohort.cohort_id}: "
+                        f"{len(avail_pairs)}/{len(ref.messina_genes)}."
+                    )
+                avail_genes = [p[0] for p in avail_pairs]
+                w_vec = np.asarray([p[1] for p in avail_pairs], dtype=np.float64)
+                w_norm = float(np.linalg.norm(w_vec))
+                w_unit = w_vec / w_norm if w_norm > 1e-9 else w_vec
 
-        # Standardize log2 expression matrix for PCA
-        log_mat = np.log2(expr.select(available).to_numpy() + 1.0)
-        mean_vec = np.nanmean(log_mat, axis=0, keepdims=True)
-        std_vec = np.nanstd(log_mat, axis=0, ddof=0, keepdims=True)
-        std_vec[std_vec == 0.0] = 1.0
-        z_mat = np.nan_to_num((log_mat - mean_vec) / std_vec, nan=0.0)
+                log_mat = np.log2(expr.select(avail_genes).to_numpy() + 1.0)
+                mu_vec = np.asarray(
+                    [ref.gene_log2_means.get(g, 0.0) for g in avail_genes], dtype=np.float64
+                ).reshape(1, -1)
+                sd_vec = np.asarray(
+                    [
+                        ref.gene_log2_stds.get(g, 1.0)
+                        if ref.gene_log2_stds.get(g, 1.0) > 1e-9
+                        else 1.0
+                        for g in avail_genes
+                    ],
+                    dtype=np.float64,
+                ).reshape(1, -1)
+                z_mat = np.nan_to_num((log_mat - mu_vec) / sd_vec, nan=0.0)
+                pc1 = (z_mat @ w_unit) * ref.messina_sign
+            case _:
+                available = [g for g in MESSINA_CKS_GENES if g in cols]
+                if len(available) < 4:
+                    return Failure(
+                        f"Too few Messina CKS chemokines available in {cohort.cohort_id}: "
+                        f"{len(available)}/{len(MESSINA_CKS_GENES)}."
+                    )
 
-        pca = PCA(n_components=1)
-        pc1 = pca.fit_transform(z_mat).flatten()
+                log_mat = np.log2(expr.select(available).to_numpy() + 1.0)
+                mean_vec = np.nanmean(log_mat, axis=0, keepdims=True)
+                std_vec = np.nanstd(log_mat, axis=0, ddof=0, keepdims=True)
+                std_vec[std_vec == 0.0] = 1.0
+                z_mat = np.nan_to_num((log_mat - mean_vec) / std_vec, nan=0.0)
 
-        # Sign orientation: correlate with CXCL9 or CXCL10 if present, else mean of chemokines
-        ref_gene = "CXCL9" if "CXCL9" in cols else ("CXCL10" if "CXCL10" in cols else available[0])
-        ref_vec = np.log2(expr.select(pl.col(ref_gene)).to_series().to_numpy() + 1.0)
+                pca = PCA(n_components=1)
+                pc1 = pca.fit_transform(z_mat).flatten()
 
-        if np.std(pc1) > 0 and np.std(ref_vec) > 0:
-            corr = np.corrcoef(pc1, ref_vec)[0, 1]
-            if corr < 0:
-                pc1 = -pc1
+                ref_gene = (
+                    "CXCL9"
+                    if "CXCL9" in cols
+                    else ("CXCL10" if "CXCL10" in cols else available[0])
+                )
+                ref_vec = np.log2(expr.select(pl.col(ref_gene)).to_series().to_numpy() + 1.0)
+
+                if np.std(pc1) > 0 and np.std(ref_vec) > 0:
+                    corr = np.corrcoef(pc1, ref_vec)[0, 1]
+                    if corr < 0:
+                        pc1 = -pc1
 
         res_df = pl.DataFrame({
             "sample_id": expr["sample_id"].to_list(),

@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import polars as pl
-from returns.maybe import Nothing, Some
+from returns.maybe import Maybe, Nothing, Some
 from returns.result import Failure, Result, Success
 
-from ..schemas import MultiOmicCohort, PredictionResult
+from ..schemas import FittedSignatureReference, MultiOmicCohort, PredictionResult
 from ..types import PredictorCategory
 
 
@@ -15,6 +15,7 @@ def compute_dna_rna_composite(
     rna_prediction: PredictionResult,
     rna_weight: float = 1.0,
     tmb_weight: float = 0.5,
+    reference: Maybe[FittedSignatureReference] = Nothing,
 ) -> Result[PredictionResult, str]:
     """Compute composite DNA-RNA response index.
 
@@ -34,13 +35,20 @@ def compute_dna_rna_composite(
                 if joined.is_empty():
                     return Failure(f"No intersecting samples between RNA and TMB in {cohort.cohort_id}.")
 
-                # Standardize RNA score
                 rna_col = pl.col("score")
-                z_rna = (rna_col - rna_col.mean()) / rna_col.std(ddof=0).fill_nan(1.0)
-
-                # Standardize log10(TMB + 1)
                 log_tmb = (pl.col("tmb_per_mb") + 1.0).log10()
-                z_tmb = (log_tmb - log_tmb.mean()) / log_tmb.std(ddof=0).fill_nan(1.0)
+
+                match reference:
+                    case Some(ref) if rna_prediction.predictor_name in ref.rna_score_means:
+                        rna_mu = ref.rna_score_means[rna_prediction.predictor_name]
+                        rna_sd = ref.rna_score_stds.get(rna_prediction.predictor_name, 1.0)
+                        rna_denom = rna_sd if rna_sd > 1e-9 else 1.0
+                        tmb_denom = ref.tmb_log10_std if ref.tmb_log10_std > 1e-9 else 1.0
+                        z_rna = ((rna_col - rna_mu) / rna_denom).fill_nan(0.0)
+                        z_tmb = ((log_tmb - ref.tmb_log10_mean) / tmb_denom).fill_nan(0.0)
+                    case _:
+                        z_rna = (rna_col - rna_col.mean()) / rna_col.std(ddof=0).fill_nan(1.0)
+                        z_tmb = (log_tmb - log_tmb.mean()) / log_tmb.std(ddof=0).fill_nan(1.0)
 
                 composite_expr = (rna_weight * z_rna) + (tmb_weight * z_tmb)
 

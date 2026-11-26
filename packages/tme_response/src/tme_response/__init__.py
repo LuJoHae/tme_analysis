@@ -8,10 +8,12 @@ __version__ = "0.1.0"
 from .schemas import (
     CohortBenchmarkResult,
     CohortPredictabilityResult,
+    FittedSignatureReference,
     GenomicVariant,
     MultiOmicCohort,
     PredictionResult,
     SynergyConfig,
+    slice_cohort_to_samples,
 )
 from .types import (
     BiopsyTimepoint,
@@ -52,6 +54,7 @@ from .signatures import (
     compute_single_gene_score,
     compute_standard_signatures,
     compute_wu_mias_score,
+    fit_signature_reference,
 )
 
 # Models
@@ -122,10 +125,14 @@ from .evaluation import (
     compute_meta_analytic_auc,
     evaluate_prediction,
     fit_univariable_cox,
+    MetaAggregationMethod,
     pool_cohort_stratum_data,
+    pool_loco_predictions,
     run_cohort_benchmark,
     run_multi_cohort_benchmark,
     standardize_prediction_scores,
+    standardize_with_reference_stats,
+    summarize_cross_cohort_metrics,
 )
 
 # Perturbations & Robustness
@@ -192,7 +199,9 @@ __all__ = [
     "PredictionResult",
     "CohortBenchmarkResult",
     "CohortPredictabilityResult",
+    "FittedSignatureReference",
     "SynergyConfig",
+    "slice_cohort_to_samples",
     # Data
     "load_multi_omic_cohort",
     "filter_baseline_samples",
@@ -205,6 +214,7 @@ __all__ = [
     "compute_single_gene_score",
     "compute_ipres_score",
     "compute_standard_signatures",
+    "fit_signature_reference",
     "compute_genebio_target_score",
     "compute_cd8_duo_score",
     "compute_davoli_cis_score",
@@ -271,8 +281,12 @@ __all__ = [
     "run_cohort_benchmark",
     "run_multi_cohort_benchmark",
     "standardize_prediction_scores",
+    "standardize_with_reference_stats",
     "pool_cohort_stratum_data",
+    "pool_loco_predictions",
     "compute_meta_analytic_auc",
+    "MetaAggregationMethod",
+    "summarize_cross_cohort_metrics",
     "compute_cohort_predictability",
     "UNIVERSAL_RNA_PREDICTORS",
     "CIndexResult",

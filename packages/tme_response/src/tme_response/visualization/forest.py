@@ -7,6 +7,7 @@ import polars as pl
 from returns.result import Failure, Result, Success
 
 
+from ..evaluation.pooling import MetaAggregationMethod, summarize_cross_cohort_metrics
 from .display_labels import with_display_labels
 
 
@@ -16,40 +17,41 @@ def create_summary_forest_plot(
     title: str | None = None,
     width: int | None = None,
     domain: list[float] | None = None,
+    method: MetaAggregationMethod = "random_effects",
 ) -> Result[alt.Chart, str]:
-    """Create a publication-grade Altair forest plot showing mean metric and 95% CI across cohorts."""
+    """Create a publication-grade Altair forest plot showing DerSimonian-Laird meta-analytic metric and 95% CI."""
     try:
         is_pr = metric == "pr_auc"
-        metric_col = "pr_auc" if is_pr else "roc_auc"
-        lower_col = "pr_auc_ci_lower" if is_pr else "roc_auc_ci_lower"
-        upper_col = "pr_auc_ci_upper" if is_pr else "roc_auc_ci_upper"
-
         default_title = (
-            "Cross-Cohort Summary Predictor Performance (Mean PR-AUC ± 95% CI)"
+            "Cross-Cohort Summary Predictor Performance (Meta-Analytic PR-AUC ± 95% CI)"
             if is_pr
-            else "Cross-Cohort Summary Predictor Performance (Mean ROC-AUC ± 95% CI)"
+            else "Cross-Cohort Summary Predictor Performance (Meta-Analytic ROC-AUC ± 95% CI)"
         )
         plot_title = title or default_title
 
-        # Enrich with human-readable display labels
-        df_enriched = with_display_labels(benchmark_df)
-        pred_label_col = "predictor_display" if "predictor_display" in df_enriched.columns else "predictor_name"
+        match summarize_cross_cohort_metrics(with_display_labels(benchmark_df), method=method):
+            case Failure(err):
+                return Failure(err)
+            case Success(meta_df):
+                pass
 
-        # Aggregate mean and CI bounds per predictor
+        pred_label_col = "predictor_display"
         summary_df = (
-            df_enriched.group_by([pred_label_col, "category"])
-            .agg([
-                pl.col(metric_col).mean().alias("mean_metric"),
-                pl.col(lower_col).mean().alias("mean_ci_lower"),
-                pl.col(upper_col).mean().alias("mean_ci_upper"),
-                pl.len().alias("n_cohorts"),
+            meta_df.with_columns([
+                pl.col("pr_mean" if is_pr else "roc_mean").alias("mean_metric"),
+                pl.col("pr_lower" if is_pr else "roc_lower").alias("mean_ci_lower"),
+                pl.col("pr_upper" if is_pr else "roc_upper").alias("mean_ci_upper"),
             ])
             .sort("mean_metric", descending=True)
         )
 
         default_domain = [0.25, 0.60] if is_pr else [0.44, 0.80]
         plot_domain = domain if domain is not None else default_domain
-        ref_val = float(benchmark_df["baseline_prevalence"].mean()) if is_pr and "baseline_prevalence" in benchmark_df.columns else 0.50
+        ref_val = (
+            float(summary_df["baseline_prevalence"].to_numpy().mean())
+            if is_pr and not summary_df.is_empty()
+            else 0.50
+        )
 
         base = alt.Chart(summary_df).encode(
             y=alt.Y(
@@ -288,6 +290,7 @@ def create_combined_summary_forest_plot(
     pr_domain: list[float] | None = None,
     sort_by: str = "roc_auc",
     spacing: int = 15,
+    method: MetaAggregationMethod = "random_effects",
 ) -> Result[alt.HConcatChart, str]:
     """Create a publication-grade two-panel forest plot (ROC-AUC and PR-AUC) with a single shared y-axis.
 
@@ -295,33 +298,13 @@ def create_combined_summary_forest_plot(
     Panel B (Right): Precision (PR-AUC) with y-axis labels and ticks suppressed.
     """
     try:
-        if benchmark_df.is_empty():
-            return Failure("Benchmark dataframe is empty.")
+        match summarize_cross_cohort_metrics(with_display_labels(benchmark_df), method=method):
+            case Failure(err):
+                return Failure(err)
+            case Success(summary_df):
+                pass
 
-        # Enrich with human-readable display labels
-        df_enriched = with_display_labels(benchmark_df)
-        pred_label_col = "predictor_display" if "predictor_display" in df_enriched.columns else "predictor_name"
-
-        # Required columns check
-        req_cols = {"roc_auc", "roc_auc_ci_lower", "roc_auc_ci_upper", "pr_auc", "pr_auc_ci_lower", "pr_auc_ci_upper"}
-        missing = req_cols - set(df_enriched.columns)
-        if missing:
-            return Failure(f"Missing required metric columns: {missing}")
-
-        # Aggregate mean and CI bounds per predictor
-        agg_exprs = [
-            pl.col("roc_auc").mean().alias("roc_mean"),
-            pl.col("roc_auc_ci_lower").mean().alias("roc_lower"),
-            pl.col("roc_auc_ci_upper").mean().alias("roc_upper"),
-            pl.col("pr_auc").mean().alias("pr_mean"),
-            pl.col("pr_auc_ci_lower").mean().alias("pr_lower"),
-            pl.col("pr_auc_ci_upper").mean().alias("pr_upper"),
-            pl.len().alias("n_cohorts"),
-        ]
-        if "baseline_prevalence" in df_enriched.columns:
-            agg_exprs.append(pl.col("baseline_prevalence").mean().alias("baseline_prevalence"))
-
-        summary_df = df_enriched.group_by([pred_label_col, "category"]).agg(agg_exprs)
+        pred_label_col = "predictor_display"
 
         # Determine predictor ordering for y-axis (top-to-bottom in Altair domain)
         match sort_by:

@@ -20,7 +20,7 @@ from .cyt import compute_cyt_score
 from .gep import compute_gep_score
 from .impres import compute_impres_score
 from .ipres import compute_ipres_score
-from .scoring import compute_standard_signatures
+from .scoring import compute_standard_signatures, fit_signature_reference
 from .single_gene import compute_single_gene_score
 
 __all__ = [
@@ -30,6 +30,7 @@ __all__ = [
     "compute_single_gene_score",
     "compute_ipres_score",
     "compute_standard_signatures",
+    "fit_signature_reference",
     "compute_genebio_target_score",
     "compute_cd8_duo_score",
     "compute_davoli_cis_score",
