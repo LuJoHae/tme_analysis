@@ -310,7 +310,7 @@ rule mp_3e1_benchmark_iatlas_icb_predictors:
     shell:
         """
         set -euo pipefail
-        python {input.script} --output-dir {params.out_dir} --enable-combined-pools
+        python {input.script} --eval-mode loco --output-dir {params.out_dir} --enable-combined-pools
         python {input.pert_script} --output-dir {params.out_dir}
         """
 
@@ -353,13 +353,14 @@ rule mp_3e4_update_texh_benchmark:
 rule mp_3e5_integrate_deconvolution_our:
     input:
         script="scripts/manuscript_pipeline/3e5_integrate_deconvolution_our.py",
-        metrics=f"{MP_3E4_DIR}/iatlas_benchmark_metrics.parquet",
-        survival=f"{MP_3E4_DIR}/survival_benchmark_metrics.parquet",
-        dca=f"{MP_3E4_DIR}/dca_benchmark_metrics.parquet",
+        metrics=f"{MP_3E1_DIR}/iatlas_benchmark_metrics.parquet",
+        survival=f"{MP_3E3_DIR}/survival_benchmark_metrics.parquet",
+        dca=f"{MP_3E3_DIR}/dca_benchmark_metrics.parquet",
         predictability=f"{MP_3E1_DIR}/cohort_predictability_metrics.parquet",
         perturbation=f"{MP_3E1_DIR}/perturbation_benchmark_metrics.parquet",
     output:
         metrics=f"{MP_3E5_DIR}/iatlas_benchmark_metrics.parquet",
+        meta_summary=f"{MP_3E5_DIR}/iatlas_meta_analytic_summary.parquet",
         survival=f"{MP_3E5_DIR}/survival_benchmark_metrics.parquet",
         dca=f"{MP_3E5_DIR}/dca_benchmark_metrics.parquet",
         pr_rna_svg=f"{MP_3E5_DIR}/fig_pr_auc_heatmap_transcriptomic_pre_standard.svg",
@@ -369,7 +370,7 @@ rule mp_3e5_integrate_deconvolution_our:
         forest_svg=f"{MP_3E5_DIR}/fig_table_s2_combined_forest_summary.svg",
         forest_png=f"{MP_3E5_DIR}/fig_table_s2_combined_forest_summary.png",
     params:
-        upstream_dir=MP_3E4_DIR,
+        upstream_dir=MP_3E1_DIR,
         out_dir=MP_3E5_DIR,
     shell:
         """
