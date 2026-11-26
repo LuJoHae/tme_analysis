@@ -89,8 +89,8 @@ def calculate_discrimination_bootstrap(
             b_pos = pos_w
             b_tot = w
         else:
-            b_pos = np.bincount(bucket_id, weights=pos_w, minlength=m_buckets)
-            b_tot = np.bincount(bucket_id, weights=w, minlength=m_buckets)
+            b_pos = np.asarray(np.bincount(bucket_id, weights=pos_w, minlength=m_buckets), dtype=np.float64)
+            b_tot = np.asarray(np.bincount(bucket_id, weights=w, minlength=m_buckets), dtype=np.float64)
 
         active = b_tot > 0.0
         b_pos = b_pos[active]
@@ -137,13 +137,13 @@ def calculate_discrimination_bootstrap(
     ci_upper_pr = float(np.percentile(boot_pr_arr, 100.0 * (1.0 - alpha / 2.0)))
 
     # Empirical two-sided p-value against chance (0.5 for ROC)
-    p_le_roc = np.mean(boot_roc_arr <= 0.5)
-    p_ge_roc = np.mean(boot_roc_arr >= 0.5)
+    p_le_roc = float(np.mean(boot_roc_arr <= 0.5))
+    p_ge_roc = float(np.mean(boot_roc_arr >= 0.5))
     p_val_roc = float(min(1.0, 2.0 * min(p_le_roc, p_ge_roc)))
 
     # Empirical two-sided p-value against baseline prevalence for PR-AUC
-    p_le_pr = np.mean(boot_pr_arr <= prevalence)
-    p_ge_pr = np.mean(boot_pr_arr >= prevalence)
+    p_le_pr = float(np.mean(boot_pr_arr <= prevalence))
+    p_ge_pr = float(np.mean(boot_pr_arr >= prevalence))
     p_val_pr = float(min(1.0, 2.0 * min(p_le_pr, p_ge_pr)))
 
     return {
