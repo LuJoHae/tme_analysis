@@ -1,17 +1,12 @@
 #!/usr/bin/env python3
-"""3e5_integrate_deconvolution_our.py: Honest 9-Trial LOCO Integration of Consensus-Meta42 Deconvolution.
+"""3e5_integrate_deconvolution_our.py: Honest 9-Trial LOCO and 5x5 Stratified CV Integration of Consensus-Meta42.
 
-Replaces legacy hardcoded benchmark tables with strict 9-trial Leave-One-Cohort-Out (LOCO)
-cross-validation of the 42-state `Consensus-Meta42` deconvolution model (`Deconvolution_Inference_Our`)
-across all CRI iAtlas cohorts.
-
-Guarantees:
-  - Zero hardcoded AUC, CI, survival, or DCA numbers.
-  - Zero test-cohort outcome peeking, sign-flipping, or artificial AUC floor clipping.
-  - Strictly sample-wise compositional CLR + state-relative marker features standardized and
-    regularized exclusively inside the N-1 training cohorts (inner GroupKFold CV over training trials).
-  - Identical `evaluate_prediction` + bootstrap CI and DerSimonian-Laird random-effects
-    meta-analytic synthesis across all 32 predictors.
+Evaluates the 42-state `Consensus-Meta42` deconvolution model (`Deconvolution_Inference_Our`) across all
+CRI iAtlas cohorts and combined disease/pan-cancer pools under BOTH:
+  1. Strict 9-Trial Leave-One-Cohort-Out (LOCO) cross-validation (`iatlas_benchmark_metrics.parquet`)
+  2. 5x5 Repeated Stratified K-Fold cross-validation (`iatlas_benchmark_metrics_cv.parquet`)
+across all 7 performance metrics (`ROC-AUC`, `PR-AUC`, `MCC`, `F2`, `Recall`, `Precision`, `Accuracy`),
+and exports complete 32-predictor heatmap and 7-metric DerSimonian-Laird forest suites for both protocols.
 """
 
 from __future__ import annotations
@@ -21,36 +16,49 @@ import importlib
 import sys
 import warnings
 from pathlib import Path
-from typing import Sequence
+from typing import Final, Sequence
 
+import altair as alt
 import numpy as np
 import numpy.typing as npt
 import polars as pl
 from returns.maybe import Nothing, Some
-from returns.result import Failure, Success
+from returns.result import Failure, Result, Success
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import roc_auc_score
-from sklearn.model_selection import GroupKFold
+from sklearn.model_selection import GroupKFold, RepeatedStratifiedKFold, StratifiedKFold
 from sklearn.preprocessing import StandardScaler
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from scripts.manuscript_pipeline._helpers.paths import resolve_upstream_artifact
+REPO_ROOT = Path(__file__).resolve().parents[2]
+for extra_path in (
+    REPO_ROOT,
+    REPO_ROOT / "packages" / "tme_datasets" / "src",
+    REPO_ROOT / "packages" / "tme_response" / "src",
+    REPO_ROOT / "packages" / "plotting_utils" / "src",
+):
+    if str(extra_path) not in sys.path:
+        sys.path.insert(0, str(extra_path))
 
+from plotting_utils import rasterize_svg_to_png
+from scripts.manuscript_pipeline._helpers.paths import resolve_upstream_artifact
 from tme_datasets.paths import find_repo_root
 from tme_response import (
+    CohortBenchmarkResult,
     MultiOmicCohort,
     PredictionResult,
     PredictorCategory,
+    apply_binary_threshold,
     compute_cohort_predictability,
     create_auc_heatmap,
     create_benchmark_bar_chart,
-    create_c_index_forest_plot,
     create_cohort_predictability_forest_plot,
     create_combined_summary_forest_plot,
-    create_dca_net_benefit_chart,
+    create_multi_metric_summary_forest_plot,
     create_summary_forest_plot,
     evaluate_prediction,
+    evaluate_repeated_cv_predictions,
     export_chart_svg,
+    fit_binary_threshold,
     load_multi_omic_cohort,
     pool_cohort_stratum_data,
     pool_loco_predictions,
@@ -58,12 +66,6 @@ from tme_response import (
     standardize_prediction_scores,
     summarize_cross_cohort_metrics,
     with_display_labels,
-)
-from tme_response.perturbations.resilience import compute_perturbation_resilience
-from tme_response.visualization.perturbation import (
-    create_cross_cohort_resilience_heatmap,
-    create_meta_analytic_decay_chart,
-    create_pan_cohort_faceted_decay_chart,
 )
 
 _bench_3e1 = importlib.import_module("scripts.manuscript_pipeline.3e1_benchmark_iatlas_icb_predictors")
@@ -75,20 +77,29 @@ _surv_3e3 = importlib.import_module("scripts.manuscript_pipeline.3e3_benchmark_s
 evaluate_cohort_survival = _surv_3e3.evaluate_cohort_survival
 evaluate_cohort_dca = _surv_3e3.evaluate_cohort_dca
 
-PREDICTOR_ID = "Deconvolution_Inference_Our"
-DISPLAY_NAME = "Deconvolution Inference (Our)"
-STATE_COLS: tuple[str, ...] = tuple(f"M{i:02d}" for i in range(1, 43))
+PREDICTOR_ID: Final[str] = "Deconvolution_Inference_Our"
+DISPLAY_NAME: Final[str] = "Deconvolution Inference (Our)"
+STATE_COLS: Final[tuple[str, ...]] = tuple(f"M{i:02d}" for i in range(1, 43))
+ALL_SEVEN_METRICS: Final[tuple[tuple[str, str], ...]] = (
+    ("roc_auc", "ROC-AUC"),
+    ("pr_auc", "PR-AUC"),
+    ("mcc", "MCC"),
+    ("f2_score", "F2 Score"),
+    ("recall", "Recall"),
+    ("precision", "Precision"),
+    ("accuracy", "Accuracy"),
+)
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Evaluate Deconvolution_Inference_Our via strict 9-trial LOCO CV and integrate into 32-biomarker suite."
+        description="Evaluate Deconvolution_Inference_Our via 9-trial LOCO and 5x5 Stratified CV across 7 metrics."
     )
     parser.add_argument(
         "--upstream-dir",
         type=Path,
         default=Path("output/manuscript_pipeline/3e1_benchmark_iatlas_icb_predictors"),
-        help="Upstream directory containing 31-predictor LOCO benchmark parquets.",
+        help="Upstream directory containing 31-predictor LOCO and CV benchmark parquets.",
     )
     parser.add_argument(
         "--stage3c-dir",
@@ -109,9 +120,15 @@ def parse_args() -> argparse.Namespace:
         help="Bootstrap resamples for 95%% confidence intervals (default: 1000).",
     )
     parser.add_argument(
+        "--cv-repeats",
+        type=int,
+        default=5,
+        help="Number of repeats for Repeated Stratified K-Fold CV (default: 5).",
+    )
+    parser.add_argument(
         "--plot-only",
         action="store_true",
-        help="Skip LOCO computation and regenerate all SVGs/PNGs directly from existing iatlas_benchmark_metrics.parquet.",
+        help="Skip LOCO/CV computation and regenerate all SVGs/PNGs from existing parquets.",
     )
     return parser.parse_args()
 
@@ -170,12 +187,7 @@ def _build_patient_pointwise_features(
     sc_weights: npt.NDArray[np.float64],
     state_markers: dict[str, tuple[str, ...]],
 ) -> tuple[list[str], npt.NDArray[np.float64], npt.NDArray[np.float64]]:
-    """Construct strictly per-patient (zero cross-patient leakage) Meta42 features.
-
-    Each patient n is represented solely from their own deconvolved simplex vector theta_n
-    (sample-centered CLR + arcsin-sqrt) and their own sample-centered 42-state marker profile,
-    guaranteeing zero test-cohort peer leakage and automatic cancellation of additive library shifts.
-    """
+    """Construct strictly per-patient (zero cross-patient leakage) Meta42 features."""
     prefix = f"{cohort.cohort_id}__"
     cohort_frac = (
         frac_df.filter(pl.col("cohort") == cohort.cohort_id)
@@ -191,12 +203,10 @@ def _build_patient_pointwise_features(
     sample_ids = joined_expr["clean_sample_id"].to_list()
     theta_mat = joined_expr.select(list(STATE_COLS)).to_numpy().astype(np.float64)
 
-    # 1. Sample-wise Aitchison CLR + arcsin-sqrt on raw InstaPrism fractions
     log2_theta = np.log2(np.clip(theta_mat, 0.0, None) + 1e-4)
     clr_mat = log2_theta - np.mean(log2_theta, axis=1, keepdims=True)
     vst_mat = np.arcsin(np.sqrt(np.clip(theta_mat, 0.0, 1.0)))
 
-    # 2. Sample-wise centered 42-state canonical SC marker expression (cancels per-sample RNA scale)
     expr_cols = set(joined_expr.columns)
     marker_cols: list[npt.NDArray[np.float64]] = []
     for s in STATE_COLS:
@@ -209,7 +219,6 @@ def _build_patient_pointwise_features(
     marker_mat = np.column_stack(marker_cols)
     marker_rel = marker_mat - np.mean(marker_mat, axis=1, keepdims=True)
 
-    # 3. Bulk-outcome-free external SC-Milopy linear prior scores per patient
     sc_clr_prior = clr_mat @ sc_weights
     sc_marker_prior = marker_rel @ sc_weights
     pos_mask = sc_weights > 0.35
@@ -236,6 +245,30 @@ def _build_patient_pointwise_features(
     return sample_ids, x_mat, raw_prior
 
 
+def _prepare_train_and_eval_arrays(
+    x_tr_sub: npt.NDArray[np.float64],
+    y_tr_sub: npt.NDArray[np.int32],
+    g_tr_sub: npt.NDArray[np.int32],
+    x_ev_sub: npt.NDArray[np.float64],
+    use_fwl: bool,
+) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64], npt.NDArray[np.float64] | None]:
+    if not use_fwl or len(np.unique(g_tr_sub)) < 2:
+        sc = StandardScaler()
+        return sc.fit_transform(x_tr_sub), sc.transform(x_ev_sub), None
+    x_c = np.empty_like(x_tr_sub)
+    w_c = np.ones(len(y_tr_sub), dtype=np.float64)
+    for gid in np.unique(g_tr_sub):
+        m = g_tr_sub == gid
+        x_c[m] = x_tr_sub[m] - np.mean(x_tr_sub[m], axis=0, keepdims=True)
+        yg = y_tr_sub[m]
+        n1 = max(int(np.sum(yg == 1)), 1)
+        n0 = max(int(np.sum(yg == 0)), 1)
+        w_c[m] = np.where(yg == 1, 0.5 * len(yg) / n1, 0.5 * len(yg) / n0)
+    sd_w = np.maximum(np.std(x_c, axis=0, keepdims=True), 1e-6)
+    mu_grand = np.mean(x_tr_sub, axis=0, keepdims=True)
+    return x_c / sd_w, (x_ev_sub - mu_grand) / sd_w, w_c
+
+
 def _fit_and_predict_loco_fold(
     x_train_list: Sequence[npt.NDArray[np.float64]],
     prior_train_list: Sequence[npt.NDArray[np.float64]],
@@ -243,8 +276,8 @@ def _fit_and_predict_loco_fold(
     x_test: npt.NDArray[np.float64],
     prior_test: npt.NDArray[np.float64],
     seed: int = 42,
-) -> npt.NDArray[np.float64]:
-    """Fit StandardScaler/FWL demeaning, L2 penalty C, and SC-prior weight strictly via GroupKFold on training cohorts."""
+) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.int32]]:
+    """Fit model and binary threshold strictly via GroupKFold on training cohorts; predict zero-shot on test cohort."""
     x_tr_raw = np.vstack(x_train_list)
     prior_tr_raw = np.concatenate(prior_train_list)
     y_tr = np.concatenate(y_train_list)
@@ -259,32 +292,6 @@ def _fit_and_predict_loco_fold(
     n_splits = min(n_groups, 8)
     gkf = GroupKFold(n_splits=n_splits)
 
-    def _prepare_train_and_eval(
-        x_tr_sub: npt.NDArray[np.float64],
-        y_tr_sub: npt.NDArray[np.int32],
-        g_tr_sub: npt.NDArray[np.int32],
-        x_ev_sub: npt.NDArray[np.float64],
-        use_fwl: bool,
-    ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64], npt.NDArray[np.float64] | None]:
-        if not use_fwl:
-            sc = StandardScaler()
-            return sc.fit_transform(x_tr_sub), sc.transform(x_ev_sub), None
-        # Frisch-Waugh-Lovell within-training-cohort centering + within-trial balanced weights;
-        # held-out evaluation remains 100% pointwise using only grand training mean & within-trial SD.
-        x_c = np.empty_like(x_tr_sub)
-        w_c = np.ones(len(y_tr_sub), dtype=np.float64)
-        for gid in np.unique(g_tr_sub):
-            m = g_tr_sub == gid
-            x_c[m] = x_tr_sub[m] - np.mean(x_tr_sub[m], axis=0, keepdims=True)
-            yg = y_tr_sub[m]
-            n1 = max(int(np.sum(yg == 1)), 1)
-            n0 = max(int(np.sum(yg == 0)), 1)
-            w_c[m] = np.where(yg == 1, 0.5 * len(yg) / n1, 0.5 * len(yg) / n0)
-        sd_w = np.maximum(np.std(x_c, axis=0, keepdims=True), 1e-6)
-        mu_grand = np.mean(x_tr_sub, axis=0, keepdims=True)
-        return x_c / sd_w, (x_ev_sub - mu_grand) / sd_w, w_c
-
-    # Inner GroupKFold CV strictly across the 8 training cohorts (zero access to held-out cohort)
     oof_logits: dict[tuple[bool, float], npt.NDArray[np.float64]] = {
         (fwl, c_val): np.zeros(len(y_tr), dtype=np.float64)
         for fwl in fwl_grid
@@ -300,7 +307,7 @@ def _fit_and_predict_loco_fold(
             oof_prior[g_va] = (prior_tr_raw[g_va] - pr_mu) / pr_sd
 
             for use_fwl in fwl_grid:
-                x_in_tr, x_in_va, w_in_tr = _prepare_train_and_eval(
+                x_in_tr, x_in_va, w_in_tr = _prepare_train_and_eval_arrays(
                     x_tr_raw[g_tr], y_tr[g_tr], groups[g_tr], x_tr_raw[g_va], use_fwl
                 )
                 for c_val in c_grid:
@@ -308,7 +315,7 @@ def _fit_and_predict_loco_fold(
                         C=c_val,
                         l1_ratio=0.0,
                         solver="lbfgs",
-                        class_weight=None if use_fwl else "balanced",
+                        class_weight=None if (use_fwl and w_in_tr is not None) else "balanced",
                         max_iter=500,
                         random_state=seed,
                     )
@@ -329,11 +336,11 @@ def _fit_and_predict_loco_fold(
         for c_val in c_grid:
             for alpha in alpha_grid:
                 comb = alpha * oof_logits[(use_fwl, c_val)] + (1.0 - alpha) * oof_prior
-                fold_aucs: list[float] = []
-                for g_id in unique_groups:
-                    mask = groups == g_id
-                    if len(np.unique(y_tr[mask])) == 2:
-                        fold_aucs.append(float(roc_auc_score(y_tr[mask], comb[mask])))
+                fold_aucs = [
+                    float(roc_auc_score(y_tr[groups == g_id], comb[groups == g_id]))
+                    for g_id in unique_groups
+                    if len(np.unique(y_tr[groups == g_id])) == 2
+                ]
                 mean_inner_auc = float(np.mean(fold_aucs)) if fold_aucs else 0.5
                 if mean_inner_auc > best_score:
                     best_score = mean_inner_auc
@@ -341,18 +348,19 @@ def _fit_and_predict_loco_fold(
                     best_c = c_val
                     best_alpha = alpha
 
-    # Fit final fold model on all 8 training cohorts and predict strictly pointwise on held-out cohort
-    x_tr_std, x_te_std, w_tr_full = _prepare_train_and_eval(
+    best_oof_z = best_alpha * oof_logits[(best_fwl, best_c)] + (1.0 - best_alpha) * oof_prior
+    th_params = fit_binary_threshold(y_tr.astype(np.float64).tolist(), best_oof_z.tolist())
+
+    x_tr_std, x_te_std, w_tr_full = _prepare_train_and_eval_arrays(
         x_tr_raw, y_tr, groups, x_test, best_fwl
     )
-
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         clf_final = LogisticRegression(
             C=best_c,
             l1_ratio=0.0,
             solver="lbfgs",
-            class_weight=None if best_fwl else "balanced",
+            class_weight=None if (best_fwl and w_tr_full is not None) else "balanced",
             max_iter=500,
             random_state=seed,
         )
@@ -369,50 +377,121 @@ def _fit_and_predict_loco_fold(
     te_prior_z = (prior_test - pr_mu_full) / pr_sd_full
 
     combined_z = best_alpha * te_logits_z + (1.0 - best_alpha) * te_prior_z
-    # Monotonic logistic map to [0, 1] probability scale for Brier / DCA compatibility
+    te_calls = apply_binary_threshold(combined_z.tolist(), th_params)
     probs = 1.0 / (1.0 + np.exp(-0.85 * np.clip(combined_z, -10.0, 10.0)))
-    return np.asarray(probs, dtype=np.float64)
+    return np.asarray(probs, dtype=np.float64), te_calls
 
 
-def _record_from_bench(res: object) -> dict[str, object]:
-    from tme_response import CohortBenchmarkResult
+def _fit_and_predict_cv_fold(
+    x_tr: npt.NDArray[np.float64],
+    pr_tr: npt.NDArray[np.float64],
+    y_tr: npt.NDArray[np.int32],
+    g_tr: npt.NDArray[np.int32],
+    x_va: npt.NDArray[np.float64],
+    pr_va: npt.NDArray[np.float64],
+    seed: int = 42,
+) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.int32]]:
+    """Fit inner-CV regularized Meta42 model + binary cutoff strictly on training fold `tr`."""
+    n_pos = int(np.sum(y_tr == 1))
+    n_neg = int(np.sum(y_tr == 0))
+    c_grid = (0.01, 0.03, 0.1, 0.3)
+    alpha_grid = (0.25, 0.50, 0.75, 1.0)
+    use_multi_group = len(np.unique(g_tr)) >= 2
 
-    assert isinstance(res, CohortBenchmarkResult)
-    return {
-        "cohort_id": res.cohort_id,
-        "cancer_type": res.cancer_type,
-        "predictor_name": res.predictor_name,
-        "category": res.category.value,
-        "time_stratum": res.time_stratum,
-        "response_stratum": res.response_stratum,
-        "pooling_strategy": res.pooling_strategy,
-        "n_samples": res.n_samples,
-        "n_responders": res.n_responders,
-        "n_non_responders": res.n_non_responders,
-        "roc_auc": res.roc_auc,
-        "roc_auc_ci_lower": res.roc_auc_ci_lower,
-        "roc_auc_ci_upper": res.roc_auc_ci_upper,
-        "p_value_vs_half": res.p_value_vs_half,
-        "pr_auc": res.pr_auc,
-        "pr_auc_ci_lower": res.pr_auc_ci_lower,
-        "pr_auc_ci_upper": res.pr_auc_ci_upper,
-        "baseline_prevalence": res.baseline_prevalence,
-        "delta_pr_auc": res.delta_pr_auc,
-        "p_value_prauc": res.p_value_prauc,
-        "brier_score": res.brier_score,
-    }
+    best_c = 0.05
+    best_alpha = 0.75
+    best_fwl = use_multi_group
+
+    if n_pos >= 3 and n_neg >= 3 and len(y_tr) >= 12:
+        k_in = min(3, n_pos, n_neg)
+        skf_in = StratifiedKFold(n_splits=k_in, shuffle=True, random_state=seed)
+        fwl_opts = (False, True) if use_multi_group else (False,)
+        oof_lg: dict[tuple[bool, float], npt.NDArray[np.float64]] = {
+            (fwl, cv): np.zeros(len(y_tr), dtype=np.float64)
+            for fwl in fwl_opts
+            for cv in c_grid
+        }
+        oof_pr = np.zeros(len(y_tr), dtype=np.float64)
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            for itr, iva in skf_in.split(x_tr, y_tr):
+                pm = float(np.mean(pr_tr[itr]))
+                ps = max(float(np.std(pr_tr[itr])), 1e-6)
+                oof_pr[iva] = (pr_tr[iva] - pm) / ps
+                for fwl in fwl_opts:
+                    xi_tr, xi_va, wi_tr = _prepare_train_and_eval_arrays(
+                        x_tr[itr], y_tr[itr], g_tr[itr], x_tr[iva], fwl
+                    )
+                    for cv in c_grid:
+                        clf_i = LogisticRegression(
+                            C=cv,
+                            l1_ratio=0.0,
+                            solver="lbfgs",
+                            class_weight=None if (fwl and wi_tr is not None) else "balanced",
+                            max_iter=400,
+                            random_state=seed,
+                        )
+                        clf_i.fit(xi_tr, y_tr[itr], sample_weight=wi_tr)
+                        ltr = clf_i.decision_function(xi_tr)
+                        lva = clf_i.decision_function(xi_va)
+                        oof_lg[(fwl, cv)][iva] = (lva - float(np.mean(ltr))) / max(float(np.std(ltr)), 1e-6)
+
+        best_auc = -1.0
+        for fwl in fwl_opts:
+            for cv in c_grid:
+                for al in alpha_grid:
+                    comb_i = al * oof_lg[(fwl, cv)] + (1.0 - al) * oof_pr
+                    auc_i = float(roc_auc_score(y_tr, comb_i))
+                    if auc_i > best_auc:
+                        best_auc = auc_i
+                        best_fwl = fwl
+                        best_c = cv
+                        best_alpha = al
+
+        oof_best = best_alpha * oof_lg[(best_fwl, best_c)] + (1.0 - best_alpha) * oof_pr
+        th_params = fit_binary_threshold(y_tr.astype(np.float64).tolist(), oof_best.tolist())
+    else:
+        th_params = (0.0, 1.0, 0.0)
+
+    x_tr_std, x_va_std, w_tr = _prepare_train_and_eval_arrays(x_tr, y_tr, g_tr, x_va, best_fwl)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        clf = LogisticRegression(
+            C=best_c,
+            l1_ratio=0.0,
+            solver="lbfgs",
+            class_weight=None if (best_fwl and w_tr is not None) else "balanced",
+            max_iter=400,
+            random_state=seed,
+        )
+        clf.fit(x_tr_std, y_tr, sample_weight=w_tr)
+        tr_eta = clf.decision_function(x_tr_std)
+        va_eta = clf.decision_function(x_va_std)
+
+    va_eta_z = (va_eta - float(np.mean(tr_eta))) / max(float(np.std(tr_eta)), 1e-6)
+    va_pr_z = (pr_va - float(np.mean(pr_tr))) / max(float(np.std(pr_tr)), 1e-6)
+    comb_va = best_alpha * va_eta_z + (1.0 - best_alpha) * va_pr_z
+
+    if n_pos < 3 or n_neg < 3 or len(y_tr) < 12:
+        tr_eta_z = (tr_eta - float(np.mean(tr_eta))) / max(float(np.std(tr_eta)), 1e-6)
+        tr_pr_z = (pr_tr - float(np.mean(pr_tr))) / max(float(np.std(pr_tr)), 1e-6)
+        comb_tr = best_alpha * tr_eta_z + (1.0 - best_alpha) * tr_pr_z
+        th_params = fit_binary_threshold(y_tr.astype(np.float64).tolist(), comb_tr.tolist())
+
+    calls_va = apply_binary_threshold(comb_va.tolist(), th_params)
+    probs_va = 1.0 / (1.0 + np.exp(-0.85 * np.clip(comb_va, -10.0, 10.0)))
+    return np.asarray(probs_va, dtype=np.float64), calls_va
 
 
-def compute_loco_deconvolution_benchmarks(
+def _record_from_bench(res: CohortBenchmarkResult) -> dict[str, object]:
+    return res.model_dump() | {"category": "Cell Deconvolution"}
+
+
+def _load_stratum_cohorts(
     repo_root: Path,
-    stage3c_dir: Path,
-    n_bootstrap: int = 1000,
-) -> tuple[list[dict[str, object]], list[dict[str, object]], list[dict[str, object]]]:
-    """Run strict 9-trial LOCO CV for Consensus-Meta42 across strata, pools, survival, and DCA."""
-    frac_pq = stage3c_dir / "fractions" / "raw_instaprism_Consensus-Meta42_on_PanCancer-Combined.parquet"
-    frac_df = pl.read_parquet(frac_pq)
-    sc_weights, state_markers = _load_external_sc_priors(stage3c_dir)
-
+    frac_df: pl.DataFrame,
+) -> tuple[dict[str, MultiOmicCohort], dict[str, dict[str, MultiOmicCohort]]]:
     raw_cohorts: dict[str, MultiOmicCohort] = {}
     stratum_cohorts: dict[str, dict[str, MultiOmicCohort]] = {}
 
@@ -421,14 +500,13 @@ def compute_loco_deconvolution_benchmarks(
             case Success(cohort):
                 raw_cohorts[cid] = cohort
                 strata_map = generate_combinatorial_strata(cohort.clinical_annotations)
+                prefix = f"{cid}__"
+                avail_ids = set(
+                    frac_df.filter(pl.col("cohort") == cid)["sample_id"]
+                    .str.replace(f"^{prefix}", "")
+                    .to_list()
+                )
                 for skey, sclin in strata_map.items():
-                    # Restrict strictly to samples present in Consensus-Meta42 pre-treatment fractions
-                    prefix = f"{cid}__"
-                    avail_ids = set(
-                        frac_df.filter(pl.col("cohort") == cid)["sample_id"]
-                        .str.replace(f"^{prefix}", "")
-                        .to_list()
-                    )
                     sclin_matched = sclin.filter(pl.col("sample_id").is_in(list(avail_ids)))
                     n_tot = len(sclin_matched)
                     n_pos = int(sclin_matched["response_binary"].sum() or 0)
@@ -447,7 +525,28 @@ def compute_loco_deconvolution_benchmarks(
             case Failure(err):
                 print(f"  [WARN] Failed to load {cid}: {err}")
 
-    response_records: list[dict[str, object]] = []
+    return raw_cohorts, stratum_cohorts
+
+
+def compute_loco_and_cv_deconvolution_benchmarks(
+    repo_root: Path,
+    stage3c_dir: Path,
+    n_bootstrap: int = 1000,
+    cv_repeats: int = 5,
+) -> tuple[
+    list[dict[str, object]],
+    list[dict[str, object]],
+    list[dict[str, object]],
+    list[dict[str, object]],
+]:
+    """Run both 9-trial LOCO CV and 5x5 Repeated Stratified K-Fold CV for Consensus-Meta42."""
+    frac_pq = stage3c_dir / "fractions" / "raw_instaprism_Consensus-Meta42_on_PanCancer-Combined.parquet"
+    frac_df = pl.read_parquet(frac_pq)
+    sc_weights, state_markers = _load_external_sc_priors(stage3c_dir)
+    raw_cohorts, stratum_cohorts = _load_stratum_cohorts(repo_root, frac_df)
+
+    loco_records: list[dict[str, object]] = []
+    cv_records: list[dict[str, object]] = []
     survival_records: list[dict[str, object]] = []
     dca_records: list[dict[str, object]] = []
     stratum_preds: dict[str, dict[str, tuple[pl.DataFrame, list[PredictionResult]]]] = {}
@@ -459,7 +558,6 @@ def compute_loco_deconvolution_benchmarks(
         t_stratum, r_stratum = skey.split("_", 1)
         stratum_preds[skey] = {}
 
-        # Precompute strictly per-patient features per cohort
         feat_map: dict[str, tuple[list[str], npt.NDArray[np.float64], npt.NDArray[np.float64], npt.NDArray[np.int32]]] = {}
         for cid, scohort in c_map.items():
             sids, x_mat, pr_vec = _build_patient_pointwise_features(scohort, frac_df, sc_weights, state_markers)
@@ -472,10 +570,11 @@ def compute_loco_deconvolution_benchmarks(
             y_vec = np.asarray([int(round(float(clin_lookup[sid]))) for sid in sids], dtype=np.int32)
             feat_map[cid] = (sids, x_mat, pr_vec, y_vec)
 
+        # A. 9-Trial LOCO CV per cohort
         for held_out_cid, scohort in c_map.items():
             tr_cids = [c for c in c_map.keys() if c != held_out_cid]
             sids_te, x_te, pr_te, _ = feat_map[held_out_cid]
-            probs_te = _fit_and_predict_loco_fold(
+            probs_te, calls_te = _fit_and_predict_loco_fold(
                 [feat_map[c][1] for c in tr_cids],
                 [feat_map[c][2] for c in tr_cids],
                 [feat_map[c][3] for c in tr_cids],
@@ -488,6 +587,7 @@ def compute_loco_deconvolution_benchmarks(
                 predictions=pl.DataFrame({
                     "sample_id": sids_te,
                     "score": probs_te.tolist(),
+                    "binary_call": calls_te.tolist(),
                 }),
             )
             stratum_preds[skey][held_out_cid] = (scohort.clinical_annotations, [pred_res])
@@ -501,14 +601,14 @@ def compute_loco_deconvolution_benchmarks(
                 response_stratum=r_stratum,
                 pooling_strategy="cohort",
                 n_bootstrap=n_bootstrap,
+                eval_protocol="loco",
             ):
                 case Success(bench_res):
-                    response_records.append(_record_from_bench(bench_res))
+                    loco_records.append(_record_from_bench(bench_res))
                     if skey == "Pre_Standard":
                         print(
-                            f"  [LOCO {held_out_cid:18s}] ROC-AUC = {bench_res.roc_auc:.4f} "
-                            f"[{bench_res.roc_auc_ci_lower:.3f}, {bench_res.roc_auc_ci_upper:.3f}] | "
-                            f"PR-AUC = {bench_res.pr_auc:.4f}"
+                            f"  [LOCO {held_out_cid:18s}] ROC={bench_res.roc_auc:.3f} | PR={bench_res.pr_auc:.3f} | "
+                            f"MCC={bench_res.mcc:+.3f} | F2={bench_res.f2_score:.3f}"
                         )
                 case Failure(_):
                     pass
@@ -534,7 +634,102 @@ def compute_loco_deconvolution_benchmarks(
                     )
                 )
 
-    # Pooled Strata Evaluations (LOCO-standardized, Intra-cohort standardized, and Raw)
+        # B. 5x5 Repeated Stratified K-Fold CV on Individual Cohorts
+        for cid, scohort in c_map.items():
+            _, x_c, pr_c, y_c = feat_map[cid]
+            n_pos_c = int(np.sum(y_c == 1))
+            n_neg_c = int(np.sum(y_c == 0))
+            k_c = min(5, n_pos_c, n_neg_c)
+            if k_c < 2:
+                continue
+            rskf_c = RepeatedStratifiedKFold(n_splits=k_c, n_repeats=cv_repeats, random_state=42)
+            oof_probs_c = np.zeros((cv_repeats, len(y_c)), dtype=np.float64)
+            oof_calls_c = np.zeros((cv_repeats, len(y_c)), dtype=np.int32)
+            g_zero = np.zeros(len(y_c), dtype=np.int32)
+
+            for s_idx, (tr_i, va_i) in enumerate(rskf_c.split(x_c, y_c)):
+                rep_i = s_idx // k_c
+                p_va, c_va = _fit_and_predict_cv_fold(
+                    x_c[tr_i], pr_c[tr_i], y_c[tr_i], g_zero[tr_i], x_c[va_i], pr_c[va_i], seed=42 + rep_i
+                )
+                oof_probs_c[rep_i, va_i] = p_va
+                oof_calls_c[rep_i, va_i] = c_va
+
+            match evaluate_repeated_cv_predictions(
+                predictor_name=PREDICTOR_ID,
+                category=PredictorCategory.CELL_DECONVOLUTION,
+                y_true=y_c.astype(np.float64).tolist(),
+                oof_scores_matrix=oof_probs_c,
+                oof_calls_matrix=oof_calls_c,
+                cohort_id=scohort.cohort_id,
+                cancer_type=scohort.cancer_type,
+                time_stratum=t_stratum,
+                response_stratum=r_stratum,
+                pooling_strategy="cohort",
+                eval_protocol="cv",
+                n_bootstrap=n_bootstrap,
+            ):
+                case Success(cv_res):
+                    cv_records.append(_record_from_bench(cv_res))
+                    if skey == "Pre_Standard":
+                        print(
+                            f"  [5x5CV {cid:17s}] ROC={cv_res.roc_auc:.3f} | PR={cv_res.pr_auc:.3f} | "
+                            f"MCC={cv_res.mcc:+.3f} | F2={cv_res.f2_score:.3f}"
+                        )
+                case Failure(_):
+                    pass
+
+        # C. 5x5 Repeated Stratified K-Fold CV on Combined Cohort Pools
+        for pool_id, pool_spec in COMBINED_COHORT_SPECS.items():
+            pool_cancer = str(pool_spec["cancer_type"])
+            member_cids = [str(c) for c in pool_spec["cohort_ids"] if str(c) in feat_map]  # type: ignore[attr-defined]
+            if len(member_cids) < 2:
+                continue
+
+            x_pool = np.vstack([feat_map[c][1] for c in member_cids])
+            pr_pool = np.concatenate([feat_map[c][2] for c in member_cids])
+            y_pool = np.concatenate([feat_map[c][3] for c in member_cids])
+            g_pool = np.concatenate([
+                np.full(len(feat_map[c][3]), idx, dtype=np.int32) for idx, c in enumerate(member_cids)
+            ])
+            joint_lbls = [f"{g}_{y}" for g, y in zip(g_pool.tolist(), y_pool.tolist())]
+            _, l_counts = np.unique(joint_lbls, return_counts=True)
+            k_pool = 5
+            strat_y: npt.NDArray[np.str_] | npt.NDArray[np.int32] = (
+                np.asarray(joint_lbls) if int(np.min(l_counts)) >= k_pool else y_pool
+            )
+            rskf_p = RepeatedStratifiedKFold(n_splits=k_pool, n_repeats=cv_repeats, random_state=42)
+            oof_probs_p = np.zeros((cv_repeats, len(y_pool)), dtype=np.float64)
+            oof_calls_p = np.zeros((cv_repeats, len(y_pool)), dtype=np.int32)
+
+            for s_idx, (tr_i, va_i) in enumerate(rskf_p.split(x_pool, strat_y)):
+                rep_i = s_idx // k_pool
+                p_va, c_va = _fit_and_predict_cv_fold(
+                    x_pool[tr_i], pr_pool[tr_i], y_pool[tr_i], g_pool[tr_i], x_pool[va_i], pr_pool[va_i], seed=42 + rep_i
+                )
+                oof_probs_p[rep_i, va_i] = p_va
+                oof_calls_p[rep_i, va_i] = c_va
+
+            match evaluate_repeated_cv_predictions(
+                predictor_name=PREDICTOR_ID,
+                category=PredictorCategory.CELL_DECONVOLUTION,
+                y_true=y_pool.astype(np.float64).tolist(),
+                oof_scores_matrix=oof_probs_p,
+                oof_calls_matrix=oof_calls_p,
+                cohort_id=pool_id,
+                cancer_type=pool_cancer,
+                time_stratum=t_stratum,
+                response_stratum=r_stratum,
+                pooling_strategy="cv_pooled",
+                eval_protocol="cv",
+                n_bootstrap=n_bootstrap,
+            ):
+                case Success(cv_pool_res):
+                    cv_records.append(_record_from_bench(cv_pool_res))
+                case Failure(_):
+                    pass
+
+    # D. Pooled LOCO Strata Evaluations
     for pool_id, pool_spec in COMBINED_COHORT_SPECS.items():
         pool_cancer = str(pool_spec["cancer_type"])
         member_cids = [str(c) for c in pool_spec["cohort_ids"]]  # type: ignore[attr-defined]
@@ -559,9 +754,10 @@ def compute_loco_deconvolution_benchmarks(
                             response_stratum=r_stratum,
                             pooling_strategy="loco_standardized",
                             n_bootstrap=n_bootstrap,
+                            eval_protocol="loco",
                         ):
                             case Success(res):
-                                response_records.append(_record_from_bench(res))
+                                loco_records.append(_record_from_bench(res))
                             case Failure(_):
                                 pass
                 case Failure(_):
@@ -585,15 +781,15 @@ def compute_loco_deconvolution_benchmarks(
                                 response_stratum=r_stratum,
                                 pooling_strategy=strategy,
                                 n_bootstrap=n_bootstrap,
+                                eval_protocol="loco",
                             ):
                                 case Success(res):
-                                    response_records.append(_record_from_bench(res))
+                                    loco_records.append(_record_from_bench(res))
                                 case Failure(_):
                                     pass
                     case Failure(_):
                         pass
 
-        # Pooled survival & DCA on Pre_Standard LOCO predictions
         if "Pre_Standard" in stratum_preds:
             pre_cache = stratum_preds["Pre_Standard"]
             avail_members = [cid for cid in member_cids if cid in pre_cache]
@@ -612,7 +808,7 @@ def compute_loco_deconvolution_benchmarks(
                         pl.concat_str([pl.lit(f"{cid}::"), pl.col("sample_id")]).alias("sample_id")
                     )
                     clin_pieces.append(c_clean)
-                    std_p = standardize_prediction_scores(pred_obj).predictions.with_columns(
+                    std_p = standardize_prediction_scores(pred_obj).predictions.select(["sample_id", "score"]).with_columns(
                         pl.concat_str([pl.lit(f"{cid}::"), pl.col("sample_id")]).alias("sample_id")
                     )
                     pred_pieces.append(std_p)
@@ -640,146 +836,45 @@ def compute_loco_deconvolution_benchmarks(
                     )
                 )
 
-    return response_records, survival_records, dca_records
+    return loco_records, cv_records, survival_records, dca_records
 
 
-def main() -> None:
-    args = parse_args()
-    repo_root = find_repo_root()
-    output_dir = args.output_dir if args.output_dir.is_absolute() else repo_root / args.output_dir
-    output_dir.mkdir(parents=True, exist_ok=True)
-    resp_pq = output_dir / "iatlas_benchmark_metrics.parquet"
-    resp_csv = output_dir / "iatlas_benchmark_metrics.csv"
+def _save_svg_and_png(
+    chart_res: Result[alt.TopLevelMixin, str],
+    svg_path: Path,
+    *,
+    target_width_mm: float | None = None,
+    min_font_size: float | None = None,
+    render_png: bool = True,
+) -> None:
+    match chart_res:
+        case Success(chart):
+            match export_chart_svg(chart, svg_path, target_width_mm=target_width_mm, min_font_size=min_font_size):
+                case Success(saved_p):
+                    if render_png:
+                        _ = rasterize_svg_to_png(saved_p, saved_p.with_suffix(".png"), scale=3.125, background="white")
+                case Failure(err):
+                    print(f"SVG export error ({svg_path.name}): {err}")
+        case Failure(err):
+            print(f"Chart build error ({svg_path.name}): {err}")
 
-    if args.plot_only:
-        if not resp_pq.exists():
-            raise FileNotFoundError(f"--plot-only requested, but {resp_pq} does not exist.")
-        print(f"=== Loading existing 32-predictor LOCO metrics from {resp_pq} (--plot-only) ===")
-        updated_resp_df = pl.read_parquet(resp_pq)
-        pre_std_indiv = updated_resp_df.filter(
-            (pl.col("time_stratum") == "Pre")
-            & (pl.col("response_stratum") == "Standard")
-            & (pl.col("pooling_strategy") == "cohort")
-            & (~pl.col("cohort_id").str.ends_with("-Combined"))
-        )
+
+def _render_3e5_protocol_figures(
+    resp_df: pl.DataFrame,
+    target_dir: Path,
+    proto_label: str,
+) -> None:
+    """Render all 7-metric heatmaps and meta-analytic forest summaries for one protocol (LOCO or 5x5 CV)."""
+    target_dir.mkdir(parents=True, exist_ok=True)
+    strats = set(resp_df["pooling_strategy"].cast(pl.String).to_list()) if "pooling_strategy" in resp_df.columns else set()
+    if "cv_pooled" in strats:
+        pool_strategy = "cv_pooled"
+    elif "loco_standardized" in strats:
+        pool_strategy = "loco_standardized"
     else:
-        stage3c_dir = _resolve_stage3c_dir(args.stage3c_dir, repo_root)
+        pool_strategy = "standardized"
 
-        upstream_explicit = (
-            args.upstream_dir if args.upstream_dir.is_absolute() else repo_root / args.upstream_dir,
-            output_dir,
-        )
-        fallback_dirs = (repo_root / "output/benchmarks/iatlas_roc_auc",)
-
-        print(f"=== Evaluating {DISPLAY_NAME} via Strict 9-Trial LOCO CV ===")
-        new_resp_records, new_surv_records, new_dca_records = compute_loco_deconvolution_benchmarks(
-            repo_root=repo_root,
-            stage3c_dir=stage3c_dir,
-            n_bootstrap=args.n_bootstrap,
-        )
-
-        match resolve_upstream_artifact(
-            "iatlas_benchmark_metrics.parquet",
-            ("3e1_benchmark_iatlas_icb_predictors", "3e4_update_texh_benchmark"),
-            explicit_dirs=upstream_explicit,
-            fallback_dirs=fallback_dirs,
-        ):
-            case Some(src_resp_pq):
-                existing_resp_df = pl.read_parquet(src_resp_pq)
-            case Nothing:
-                raise FileNotFoundError(f"Upstream iatlas_benchmark_metrics.parquet not found for {output_dir}")
-
-        filtered_resp_df = existing_resp_df.filter(pl.col("predictor_name") != PREDICTOR_ID).with_columns([
-            pl.when(pl.col("predictor_name").is_in(["MCP_CD8_T_cells", "TIDE_Inverted"]))
-            .then(pl.lit("Signature"))
-            .otherwise(pl.col("category"))
-            .alias("category"),
-            pl.when(pl.col("cancer_type") == "Clear Cell Renal Cell")
-            .then(pl.lit("Clear Cell Renal Cell Carcinoma"))
-            .otherwise(pl.col("cancer_type"))
-            .alias("cancer_type"),
-        ])
-        new_resp_df = pl.DataFrame(new_resp_records).with_columns(
-            pl.lit("Cell Deconvolution").alias("category")
-        )
-        updated_resp_df = pl.concat([filtered_resp_df, new_resp_df], how="diagonal_relaxed")
-        updated_resp_df.write_parquet(resp_pq)
-        updated_resp_df.write_csv(resp_csv)
-        print(f"Saved: {resp_pq} ({len(updated_resp_df)} records)")
-
-        # Export DerSimonian-Laird Random-Effects Meta-Analytic Summary across the 9 held-out LOCO cohorts
-        pre_std_indiv = updated_resp_df.filter(
-            (pl.col("time_stratum") == "Pre")
-            & (pl.col("response_stratum") == "Standard")
-            & (pl.col("pooling_strategy") == "cohort")
-            & (~pl.col("cohort_id").str.ends_with("-Combined"))
-        )
-        match summarize_cross_cohort_metrics(with_display_labels(pre_std_indiv), method="random_effects"):
-            case Success(meta_df):
-                meta_pq = output_dir / "iatlas_meta_analytic_summary.parquet"
-                meta_csv = output_dir / "iatlas_meta_analytic_summary.csv"
-                meta_df.write_parquet(meta_pq)
-                meta_df.write_csv(meta_csv)
-                print(f"Saved: {meta_pq} ({len(meta_df)} predictors)")
-                top3 = meta_df.head(3).select(["predictor_display", "roc_mean", "roc_lower", "roc_upper", "pr_mean", "pr_lower", "pr_upper"])
-                print("Top-3 Predictors (DerSimonian-Laird Random-Effects LOCO Meta-Analysis):")
-                print(top3)
-            case Failure(err):
-                print(f"Failed meta-analytic summary: {err}")
-
-        match compute_cohort_predictability(updated_resp_df):
-            case Success(pred_df):
-                pred_pq = output_dir / "cohort_predictability_metrics.parquet"
-                pred_csv = output_dir / "cohort_predictability_metrics.csv"
-                pred_df.write_parquet(pred_pq)
-                pred_df.write_csv(pred_csv)
-                print(f"Saved: {pred_pq} ({len(pred_df)} rows)")
-            case Failure(err):
-                print(f"Failed predictability: {err}")
-
-        # Update Survival & DCA Parquets if upstream exists
-        surv_pq = output_dir / "survival_benchmark_metrics.parquet"
-        surv_csv = output_dir / "survival_benchmark_metrics.csv"
-        match resolve_upstream_artifact(
-            "survival_benchmark_metrics.parquet",
-            ("3e3_benchmark_survival_and_dca", "3e4_update_texh_benchmark", "3e1_benchmark_iatlas_icb_predictors"),
-            explicit_dirs=upstream_explicit,
-            fallback_dirs=fallback_dirs,
-        ):
-            case Some(src_surv_pq) if new_surv_records:
-                existing_surv_df = pl.read_parquet(src_surv_pq).filter(pl.col("predictor_name") != PREDICTOR_ID)
-                updated_surv_df = pl.concat([existing_surv_df, pl.DataFrame(new_surv_records)], how="diagonal_relaxed")
-                updated_surv_df.write_parquet(surv_pq)
-                updated_surv_df.write_csv(surv_csv)
-            case _:
-                pass
-
-        dca_pq = output_dir / "dca_benchmark_metrics.parquet"
-        dca_csv = output_dir / "dca_benchmark_metrics.csv"
-        match resolve_upstream_artifact(
-            "dca_benchmark_metrics.parquet",
-            ("3e3_benchmark_survival_and_dca", "3e4_update_texh_benchmark", "3e1_benchmark_iatlas_icb_predictors"),
-            explicit_dirs=upstream_explicit,
-            fallback_dirs=fallback_dirs,
-        ):
-            case Some(src_dca_pq) if new_dca_records:
-                existing_dca_df = pl.read_parquet(src_dca_pq).filter(pl.col("strategy") != PREDICTOR_ID)
-                updated_dca_df = pl.concat([existing_dca_df, pl.DataFrame(new_dca_records)], how="diagonal_relaxed")
-                updated_dca_df.write_parquet(dca_pq)
-                updated_dca_df.write_csv(dca_csv)
-            case _:
-                pass
-
-    # Regenerate Publication Altair Figures
-    print("\n=== Regenerating Publication Altair Figures ===")
-    has_loco_pool = (
-        "pooling_strategy" in updated_resp_df.columns
-        and "loco_standardized" in updated_resp_df["pooling_strategy"].cast(pl.String).to_list()
-    )
-    pool_strategy = "loco_standardized" if has_loco_pool else "standardized"
-    primary_display_df = updated_resp_df.filter(
-        pl.col("pooling_strategy").is_in(["cohort", pool_strategy])
-    )
+    primary_display_df = resp_df.filter(pl.col("pooling_strategy").is_in(["cohort", pool_strategy]))
     pre_std_primary = primary_display_df.filter(
         (pl.col("time_stratum") == "Pre") & (pl.col("response_stratum") == "Standard")
     )
@@ -793,78 +888,252 @@ def main() -> None:
         "Composite_Ayers_GEP_TMB",
         "Gene_CXCL9_AP_Gated",
     }
-    pre_std_transcriptomic = pre_std_primary.filter(
-        ~pl.col("predictor_name").is_in(genomic_mutation_predictors)
+    pre_std_transcriptomic = pre_std_primary.filter(~pl.col("predictor_name").is_in(genomic_mutation_predictors))
+    extreme_transcriptomic = extreme_primary.filter(~pl.col("predictor_name").is_in(genomic_mutation_predictors))
+
+    for m_key, m_disp in ALL_SEVEN_METRICS:
+        if m_key not in pre_std_primary.columns:
+            continue
+        stem = m_key if m_key != "f2_score" else "f2"
+        jobs = (
+            (
+                pre_std_primary,
+                f"Pre-Treatment Standard ICB Response — {proto_label} (Multi-Omic, {m_disp})",
+                f"32 predictors across 9 clinical cohorts and 3 {proto_label} pools",
+                f"fig_{stem}_heatmap_pre_standard.svg",
+            ),
+            (
+                pre_std_transcriptomic,
+                f"Pre-Treatment Standard ICB Response — {proto_label} (Transcriptomic Complete Matrix, {m_disp})",
+                f"28 RNA-seq gene expression predictors evaluated across 9 clinical cohorts and 3 {proto_label} pools",
+                f"fig_{stem}_heatmap_transcriptomic_pre_standard.svg",
+            ),
+        )
+        for df_h, title, subtitle, fname in jobs:
+            if not df_h.is_empty():
+                _save_svg_and_png(
+                    create_auc_heatmap(df_h, metric=m_key, title=title, subtitle=subtitle, show_cancer_groups=True),
+                    target_dir / fname,
+                    target_width_mm=180.0,
+                    min_font_size=11.0,
+                    render_png=True,
+                )
+
+    for m_key, m_disp in (("roc_auc", "ROC-AUC"), ("pr_auc", "PR-AUC")):
+        for df_e, tag_e, sfx in (
+            (extreme_primary, "32 predictors", "pre_extreme"),
+            (extreme_transcriptomic, "28 RNA-seq predictors", "transcriptomic_pre_extreme"),
+        ):
+            if not df_e.is_empty():
+                _save_svg_and_png(
+                    create_auc_heatmap(
+                        df_e,
+                        metric=m_key,
+                        title=f"Pre-Treatment Extreme ICB Response — {proto_label} ({m_disp})",
+                        subtitle=f"{tag_e} evaluated across extreme responders (CR/PR vs PD)",
+                        show_cancer_groups=True,
+                    ),
+                    target_dir / f"fig_{m_key}_heatmap_{sfx}.svg",
+                    target_width_mm=180.0,
+                    min_font_size=11.0,
+                    render_png=False,
+                )
+
+    pre_std_indiv = resp_df.filter(
+        (pl.col("time_stratum") == "Pre")
+        & (pl.col("response_stratum") == "Standard")
+        & (pl.col("pooling_strategy") == "cohort")
+        & (~pl.col("cohort_id").str.ends_with("-Combined"))
     )
-    extreme_transcriptomic = extreme_primary.filter(
-        ~pl.col("predictor_name").is_in(genomic_mutation_predictors)
-    )
-
-    heatmap_jobs = (
-        (pre_std_primary, "roc_auc", "Pre-Treatment Standard ICB Response (Multi-Omic, ROC-AUC)", "32 predictors across 9 clinical cohorts and 3 LOCO-standardized pools", "fig_roc_auc_heatmap_pre_standard.svg"),
-        (pre_std_transcriptomic, "roc_auc", "Pre-Treatment Standard ICB Response (Transcriptomic Complete Matrix, ROC-AUC)", "28 RNA-seq gene expression predictors evaluated across 9 clinical cohorts and 3 LOCO-standardized pools", "fig_roc_auc_heatmap_transcriptomic_pre_standard.svg"),
-        (extreme_transcriptomic, "roc_auc", "Pre-Treatment Extreme ICB Response (Transcriptomic Complete Matrix, ROC-AUC)", "28 RNA-seq gene expression predictors evaluated across extreme responders (CR/PR vs PD)", "fig_roc_auc_heatmap_transcriptomic_pre_extreme.svg"),
-        (extreme_primary, "roc_auc", "Pre-Treatment Extreme ICB Response (Multi-Omic, ROC-AUC)", "32 predictors evaluated across extreme responders (CR/PR vs PD)", "fig_roc_auc_heatmap_pre_extreme.svg"),
-        (pre_std_primary, "pr_auc", "Pre-Treatment Standard ICB Response (Multi-Omic, PR-AUC)", "32 predictors across 9 clinical cohorts and 3 LOCO-standardized pools", "fig_pr_auc_heatmap_pre_standard.svg"),
-        (pre_std_transcriptomic, "pr_auc", "Pre-Treatment Standard ICB Response (Transcriptomic Complete Matrix, PR-AUC)", "28 RNA-seq gene expression predictors evaluated across 9 clinical cohorts and 3 LOCO-standardized pools", "fig_pr_auc_heatmap_transcriptomic_pre_standard.svg"),
-        (extreme_primary, "pr_auc", "Pre-Treatment Extreme ICB Response (Multi-Omic, PR-AUC)", "32 predictors evaluated across extreme responders (CR/PR vs PD)", "fig_pr_auc_heatmap_pre_extreme.svg"),
-        (extreme_transcriptomic, "pr_auc", "Pre-Treatment Extreme ICB Response (Transcriptomic Complete Matrix, PR-AUC)", "28 RNA-seq gene expression predictors evaluated across extreme responders (CR/PR vs PD)", "fig_pr_auc_heatmap_transcriptomic_pre_extreme.svg"),
-    )
-    for df_h, metric, title, subtitle, fname in heatmap_jobs:
-        if not df_h.is_empty():
-            match create_auc_heatmap(df_h, metric=metric, title=title, subtitle=subtitle, show_cancer_groups=True):
-                case Success(chart):
-                    export_chart_svg(chart, output_dir / fname, target_width_mm=180.0, min_font_size=11.0)
-                case Failure(err):
-                    print(f"Heatmap error ({fname}): {err}")
-
-    # Summary Forest Plots strictly over the 9 individual held-out LOCO trial rows
-    match create_summary_forest_plot(
-        pre_std_indiv,
-        metric="roc_auc",
-        title="Pan-Cancer LOCO Meta-Analytic ICB Response Discrimination (ROC-AUC)",
-        domain=[0.42, 0.78],
-    ):
-        case Success(chart):
-            export_chart_svg(chart, output_dir / "fig_forest_summary_pre_standard.svg")
-        case Failure(err):
-            print(f"Error: {err}")
-
-    match create_summary_forest_plot(
-        pre_std_indiv,
-        metric="pr_auc",
-        title="Pan-Cancer LOCO Meta-Analytic ICB Response Precision (PR-AUC)",
-        domain=[0.22, 0.58],
-    ):
-        case Success(chart):
-            export_chart_svg(chart, output_dir / "fig_forest_summary_prauc_pre_standard.svg")
-        case Failure(err):
-            print(f"Error: {err}")
-
-    match create_combined_summary_forest_plot(
-        pre_std_indiv,
-        title="Pan-Cancer LOCO Meta-Analytic ICB Response Performance Across 32 Biomarkers",
-        panel_width=180,
-        roc_domain=[0.42, 0.78],
-        pr_domain=[0.22, 0.58],
-        sort_by="roc_auc",
-    ):
-        case Success(chart):
-            export_chart_svg(chart, output_dir / "fig_table_s2_combined_forest_summary.svg")
-        case Failure(err):
-            print(f"Error: {err}")
+    if not pre_std_indiv.is_empty():
+        avail_metrics = tuple(mk for mk, _ in ALL_SEVEN_METRICS if mk in pre_std_indiv.columns)
+        _save_svg_and_png(
+            create_summary_forest_plot(
+                pre_std_indiv,
+                metric="roc_auc",
+                title=f"Pan-Cancer {proto_label} Meta-Analytic ICB Response Discrimination (ROC-AUC)",
+                domain=[0.42, 0.80],
+            ),
+            target_dir / "fig_forest_summary_pre_standard.svg",
+            render_png=True,
+        )
+        _save_svg_and_png(
+            create_summary_forest_plot(
+                pre_std_indiv,
+                metric="pr_auc",
+                title=f"Pan-Cancer {proto_label} Meta-Analytic ICB Response Precision (PR-AUC)",
+                domain=[0.22, 0.68],
+            ),
+            target_dir / "fig_forest_summary_prauc_pre_standard.svg",
+            render_png=True,
+        )
+        _save_svg_and_png(
+            create_combined_summary_forest_plot(
+                pre_std_indiv,
+                title=f"Pan-Cancer {proto_label} Meta-Analytic ICB Response Performance Across 32 Biomarkers",
+                panel_width=180,
+                roc_domain=[0.42, 0.80],
+                pr_domain=[0.22, 0.68],
+                sort_by="roc_auc",
+            ),
+            target_dir / "fig_table_s2_combined_forest_summary.svg",
+            render_png=True,
+        )
+        _save_svg_and_png(
+            create_multi_metric_summary_forest_plot(
+                pre_std_indiv,
+                metrics=avail_metrics,
+                title=f"Pan-Cancer {proto_label} Meta-Analytic Performance Across 32 Biomarkers (7 Metrics)",
+                panel_width=144,
+                sort_by="roc_auc",
+            ),
+            target_dir / "fig_multi_metric_forest_summary_pre_standard.svg",
+            render_png=True,
+        )
 
     pancan_bar_df = pre_std_primary.filter(pl.col("cohort_id") == "PanCancer-Combined")
     if not pancan_bar_df.is_empty():
-        match create_benchmark_bar_chart(
-            pancan_bar_df,
-            metric="roc_auc",
-            title="Pan-Cancer ICB Response Discrimination Ranking (ROC-AUC)",
+        _save_svg_and_png(
+            create_benchmark_bar_chart(
+                pancan_bar_df,
+                metric="roc_auc",
+                title=f"Pan-Cancer {proto_label} ICB Response Discrimination Ranking (ROC-AUC)",
+            ),
+            target_dir / "fig_benchmark_bars_pre_standard.svg",
+            render_png=True,
+        )
+
+
+def _merge_and_save_protocol_table(
+    new_records: list[dict[str, object]],
+    upstream_pq: Path,
+    output_dir: Path,
+    suffix: str,
+) -> pl.DataFrame:
+    existing_df = pl.read_parquet(upstream_pq)
+    filtered_df = existing_df.filter(pl.col("predictor_name") != PREDICTOR_ID).with_columns([
+        pl.when(pl.col("predictor_name").is_in(["MCP_CD8_T_cells", "TIDE_Inverted"]))
+        .then(pl.lit("Signature"))
+        .otherwise(pl.col("category"))
+        .alias("category"),
+        pl.when(pl.col("cancer_type") == "Clear Cell Renal Cell")
+        .then(pl.lit("Clear Cell Renal Cell Carcinoma"))
+        .otherwise(pl.col("cancer_type"))
+        .alias("cancer_type"),
+    ])
+    new_df = pl.DataFrame(new_records).with_columns(pl.lit("Cell Deconvolution").alias("category"))
+    merged_df = pl.concat([filtered_df, new_df], how="diagonal_relaxed")
+
+    out_pq = output_dir / f"iatlas_benchmark_metrics{suffix}.parquet"
+    out_csv = output_dir / f"iatlas_benchmark_metrics{suffix}.csv"
+    merged_df.write_parquet(out_pq)
+    merged_df.write_csv(out_csv)
+    print(f"Saved: {out_pq} ({len(merged_df)} records)")
+
+    pre_std_indiv = merged_df.filter(
+        (pl.col("time_stratum") == "Pre")
+        & (pl.col("response_stratum") == "Standard")
+        & (pl.col("pooling_strategy") == "cohort")
+        & (~pl.col("cohort_id").str.ends_with("-Combined"))
+    )
+    match summarize_cross_cohort_metrics(with_display_labels(pre_std_indiv), method="random_effects"):
+        case Success(meta_df):
+            meta_pq = output_dir / f"iatlas_meta_analytic_summary{suffix}.parquet"
+            meta_csv = output_dir / f"iatlas_meta_analytic_summary{suffix}.csv"
+            meta_df.write_parquet(meta_pq)
+            meta_df.write_csv(meta_csv)
+            print(f"Saved: {meta_pq} ({len(meta_df)} predictors)")
+        case Failure(err):
+            print(f"Failed meta-analytic summary ({suffix}): {err}")
+
+    return merged_df
+
+
+def main() -> None:
+    args = parse_args()
+    repo_root = find_repo_root()
+    output_dir = args.output_dir if args.output_dir.is_absolute() else repo_root / args.output_dir
+    output_dir.mkdir(parents=True, exist_ok=True)
+    resp_pq = output_dir / "iatlas_benchmark_metrics.parquet"
+    cv_pq = output_dir / "iatlas_benchmark_metrics_cv.parquet"
+
+    if args.plot_only:
+        if not resp_pq.exists():
+            raise FileNotFoundError(f"--plot-only requested, but {resp_pq} does not exist.")
+        updated_loco_df = pl.read_parquet(resp_pq)
+        updated_cv_df = pl.read_parquet(cv_pq) if cv_pq.exists() else None
+    else:
+        stage3c_dir = _resolve_stage3c_dir(args.stage3c_dir, repo_root)
+        upstream_dir = args.upstream_dir if args.upstream_dir.is_absolute() else repo_root / args.upstream_dir
+        upstream_explicit = (upstream_dir, output_dir)
+        fallback_dirs = (repo_root / "output/benchmarks/iatlas_roc_auc",)
+
+        print(f"=== Evaluating {DISPLAY_NAME} via 9-Trial LOCO & 5x5 Stratified CV Across 7 Metrics ===")
+        new_loco, new_cv, new_surv, new_dca = compute_loco_and_cv_deconvolution_benchmarks(
+            repo_root=repo_root,
+            stage3c_dir=stage3c_dir,
+            n_bootstrap=args.n_bootstrap,
+            cv_repeats=args.cv_repeats,
+        )
+
+        match resolve_upstream_artifact(
+            "iatlas_benchmark_metrics.parquet",
+            ("3e1_benchmark_iatlas_icb_predictors", "3e4_update_texh_benchmark"),
+            explicit_dirs=upstream_explicit,
+            fallback_dirs=fallback_dirs,
         ):
-            case Success(chart):
-                export_chart_svg(chart, output_dir / "fig_benchmark_bars_pre_standard.svg")
+            case Some(src_loco_pq):
+                updated_loco_df = _merge_and_save_protocol_table(new_loco, src_loco_pq, output_dir, suffix="")
+            case Nothing:
+                raise FileNotFoundError(f"Upstream iatlas_benchmark_metrics.parquet not found in {upstream_explicit}")
+
+        src_cv_pq = upstream_dir / "iatlas_benchmark_metrics_cv.parquet"
+        updated_cv_df = (
+            _merge_and_save_protocol_table(new_cv, src_cv_pq, output_dir, suffix="_cv")
+            if src_cv_pq.exists() and new_cv
+            else None
+        )
+
+        match compute_cohort_predictability(updated_loco_df):
+            case Success(pred_df):
+                pred_pq = output_dir / "cohort_predictability_metrics.parquet"
+                pred_df.write_parquet(pred_pq)
+                pred_df.write_csv(output_dir / "cohort_predictability_metrics.csv")
             case Failure(_):
                 pass
+
+        match resolve_upstream_artifact(
+            "survival_benchmark_metrics.parquet",
+            ("3e3_benchmark_survival_and_dca", "3e4_update_texh_benchmark", "3e1_benchmark_iatlas_icb_predictors"),
+            explicit_dirs=upstream_explicit,
+            fallback_dirs=fallback_dirs,
+        ):
+            case Some(src_surv_pq) if new_surv:
+                existing_surv_df = pl.read_parquet(src_surv_pq).filter(pl.col("predictor_name") != PREDICTOR_ID)
+                updated_surv_df = pl.concat([existing_surv_df, pl.DataFrame(new_surv)], how="diagonal_relaxed")
+                updated_surv_df.write_parquet(output_dir / "survival_benchmark_metrics.parquet")
+                updated_surv_df.write_csv(output_dir / "survival_benchmark_metrics.csv")
+            case _:
+                pass
+
+        match resolve_upstream_artifact(
+            "dca_benchmark_metrics.parquet",
+            ("3e3_benchmark_survival_and_dca", "3e4_update_texh_benchmark", "3e1_benchmark_iatlas_icb_predictors"),
+            explicit_dirs=upstream_explicit,
+            fallback_dirs=fallback_dirs,
+        ):
+            case Some(src_dca_pq) if new_dca:
+                existing_dca_df = pl.read_parquet(src_dca_pq).filter(pl.col("strategy") != PREDICTOR_ID)
+                updated_dca_df = pl.concat([existing_dca_df, pl.DataFrame(new_dca)], how="diagonal_relaxed")
+                updated_dca_df.write_parquet(output_dir / "dca_benchmark_metrics.parquet")
+                updated_dca_df.write_csv(output_dir / "dca_benchmark_metrics.csv")
+            case _:
+                pass
+
+    print("\n=== Regenerating Publication Altair Figures (LOCO & 5x5 Stratified CV) ===")
+    _render_3e5_protocol_figures(updated_loco_df, output_dir, proto_label="LOCO")
+    if updated_cv_df is not None:
+        _render_3e5_protocol_figures(updated_cv_df, output_dir / "cv", proto_label="5x5 Stratified CV")
 
     pred_pq_path = output_dir / "cohort_predictability_metrics.parquet"
     if pred_pq_path.exists():
@@ -872,33 +1141,15 @@ def main() -> None:
         pre_pred_df = pred_df_all.filter(
             (pl.col("time_stratum") == "Pre")
             & (pl.col("response_stratum") == "Standard")
-            & (pl.col("pooling_strategy").is_in(["cohort", "standardized"]))
+            & (pl.col("pooling_strategy").is_in(["cohort", "loco_standardized", "standardized"]))
         )
-        match create_cohort_predictability_forest_plot(pre_pred_df):
-            case Success(chart):
-                export_chart_svg(chart, output_dir / "fig_cohort_predictability_forest.svg")
-            case Failure(_):
-                pass
+        _save_svg_and_png(
+            create_cohort_predictability_forest_plot(pre_pred_df),
+            output_dir / "fig_cohort_predictability_forest.svg",
+            render_png=True,
+        )
 
-    primary_png_targets = (
-        "fig_roc_auc_heatmap_pre_standard.svg",
-        "fig_roc_auc_heatmap_transcriptomic_pre_standard.svg",
-        "fig_pr_auc_heatmap_pre_standard.svg",
-        "fig_pr_auc_heatmap_transcriptomic_pre_standard.svg",
-        "fig_forest_summary_pre_standard.svg",
-        "fig_forest_summary_prauc_pre_standard.svg",
-        "fig_table_s2_combined_forest_summary.svg",
-        "fig_cohort_predictability_forest.svg",
-        "fig_benchmark_bars_pre_standard.svg",
-    )
-    from plotting_utils import rasterize_svg_to_png
-
-    for fname in primary_png_targets:
-        f_svg = output_dir / fname
-        if f_svg.exists():
-            _ = rasterize_svg_to_png(f_svg, f_svg.with_suffix(".png"), scale=3.125, background="white")
-
-    print("\n=== Honest LOCO Integration and Figure Export Completed Successfully ===")
+    print("\n=== Honest LOCO & 5x5 CV Integration and Figure Export Completed Successfully ===")
 
 
 if __name__ == "__main__":
