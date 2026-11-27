@@ -41,3 +41,11 @@ class ClinicalResponse(str, Enum):
     RESPONDER = "Responder"
     NON_RESPONDER = "Non-Responder"
     UNKNOWN = "Unknown"
+
+
+@unique
+class EvaluationMode(str, Enum):
+    """Strict out-of-sample evaluation protocols (in-sample train==test is banned)."""
+    LOCO = "loco"
+    REPEATED_CV = "repeated_cv"
+    HOLDOUT = "holdout"
