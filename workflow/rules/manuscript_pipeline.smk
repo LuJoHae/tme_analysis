@@ -301,10 +301,16 @@ rule mp_3e1_benchmark_iatlas_icb_predictors:
     input:
         script="scripts/manuscript_pipeline/3e1_benchmark_iatlas_icb_predictors.py",
         pert_script="scripts/manuscript_pipeline/3e1b_benchmark_iatlas_perturbations.py",
+        plot_script="scripts/manuscript_pipeline/3e1c_plot_iatlas_icb_predictors.py",
     output:
         metrics=f"{MP_3E1_DIR}/iatlas_benchmark_metrics.parquet",
         predictability=f"{MP_3E1_DIR}/cohort_predictability_metrics.parquet",
         perturbation=f"{MP_3E1_DIR}/perturbation_benchmark_metrics.parquet",
+        pr_svg=f"{MP_3E1_DIR}/fig_pr_auc_heatmap_pre_standard.svg",
+        roc_svg=f"{MP_3E1_DIR}/fig_roc_auc_heatmap_pre_standard.svg",
+        pr_rna_svg=f"{MP_3E1_DIR}/fig_pr_auc_heatmap_transcriptomic_pre_standard.svg",
+        roc_rna_svg=f"{MP_3E1_DIR}/fig_roc_auc_heatmap_transcriptomic_pre_standard.svg",
+        forest_svg=f"{MP_3E1_DIR}/fig_combined_forest_summary_pre_standard.svg",
     params:
         out_dir=MP_3E1_DIR,
     shell:
@@ -312,6 +318,7 @@ rule mp_3e1_benchmark_iatlas_icb_predictors:
         set -euo pipefail
         python {input.script} --eval-mode loco --output-dir {params.out_dir} --enable-combined-pools
         python {input.pert_script} --output-dir {params.out_dir}
+        python {input.plot_script} --input-dir {params.out_dir} --output-dir {params.out_dir}
         """
 
 
