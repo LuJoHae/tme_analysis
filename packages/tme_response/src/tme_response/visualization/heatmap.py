@@ -364,6 +364,8 @@ def create_auc_heatmap(
                 sort=y_sort,
                 axis=alt.Axis(
                     labelLimit=380,
+                    minExtent=255,
+                    maxExtent=320,
                     labelFontSize=12.0,
                     labelFontWeight=alt.condition(
                         alt.datum.value == "Deconvolution Inference (Our)",
@@ -371,7 +373,7 @@ def create_auc_heatmap(
                         alt.value("normal"),
                     ),
                     titleFontSize=13.5,
-                    titlePadding=26,
+                    titlePadding=14,
                 ),
             ),
         )
