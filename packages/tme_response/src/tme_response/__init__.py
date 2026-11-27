@@ -18,16 +18,49 @@ from .schemas import (
 from .types import (
     BiopsyTimepoint,
     ClinicalResponse,
+    EvaluationMode,
     PredictorCategory,
     ValidationMetric,
 )
 
-# Data Ingestion
+# Data Ingestion & Stratum Slicing
 from .data import (
+    StratumFilterConfig,
+    concat_cohorts_with_prefix,
     filter_baseline_samples,
+    generate_combinatorial_strata,
     load_multi_omic_cohort,
     parse_cna_file,
     parse_maf_mutations,
+    slice_cohorts_by_strata,
+    split_prefixed_cohort_by_source,
+)
+
+# Unified Strict Train->Test Classifiers
+from .classifiers import (
+    DECONV_PREDICTOR_ID,
+    META42_STATE_COLS,
+    BiomarkerClassifier,
+    CalibrationParams,
+    ClassifierSpec,
+    DeconvClassifierResources,
+    FittedClassifierArtifact,
+    FittedDeconvMeta42Model,
+    FittedPublishedModel,
+    FittedSupervisedPanelModel,
+    ModalityRequirement,
+    apply_calibration_head,
+    build_all_32_classifiers,
+    build_calibrated_prediction_result,
+    build_comparator_classifiers,
+    build_supervised_panel_classifiers,
+    collect_required_genes,
+    filter_cohort_to_modality_coverage,
+    fit_calibration_head,
+    load_consensus_meta42_resources,
+    make_consensus_meta42_classifier,
+    make_supervised_gene_panel_classifier,
+    select_classifiers_by_name,
 )
 
 # Signatures
@@ -108,11 +141,19 @@ from .deconvolution import (
 
 # Evaluation
 from .evaluation import (
+    DEFAULT_IATLAS_COHORTS,
+    DEFAULT_IATLAS_COMBINED_POOLS,
+    BenchmarkConfig,
+    BenchmarkSuiteOutput,
     CIndexResult,
+    CombinedPoolSpec,
     CoxHazardResult,
     DCAResultRecord,
+    MetaAggregationMethod,
+    StratumBenchmarkOutput,
     UNIVERSAL_RNA_PREDICTORS,
     apply_binary_threshold,
+    assert_disjoint_train_test,
     calculate_brier_score,
     calculate_c_index_bootstrap,
     calculate_classification_bootstrap,
@@ -129,11 +170,12 @@ from .evaluation import (
     evaluate_repeated_cv_predictions,
     fit_binary_threshold,
     fit_univariable_cox,
-    MetaAggregationMethod,
     pool_cohort_stratum_data,
     pool_loco_predictions,
-    run_cohort_benchmark,
+    run_benchmark,
+    run_holdout_benchmark,
     run_multi_cohort_benchmark,
+    run_multi_stratum_benchmark,
     standardize_prediction_scores,
     standardize_with_reference_stats,
     summarize_cross_cohort_metrics,
@@ -192,13 +234,13 @@ from .visualization import (
     with_display_labels,
 )
 
-
 __all__ = [
     # Types & Models
     "PredictorCategory",
     "ValidationMetric",
     "BiopsyTimepoint",
     "ClinicalResponse",
+    "EvaluationMode",
     "GenomicVariant",
     "MultiOmicCohort",
     "PredictionResult",
@@ -207,11 +249,40 @@ __all__ = [
     "FittedSignatureReference",
     "SynergyConfig",
     "slice_cohort_to_samples",
-    # Data
-    "load_multi_omic_cohort",
+    # Data & Stratum Slicing
+    "StratumFilterConfig",
+    "concat_cohorts_with_prefix",
     "filter_baseline_samples",
+    "generate_combinatorial_strata",
+    "load_multi_omic_cohort",
     "parse_maf_mutations",
     "parse_cna_file",
+    "slice_cohorts_by_strata",
+    "split_prefixed_cohort_by_source",
+    # Classifiers
+    "BiomarkerClassifier",
+    "CalibrationParams",
+    "ClassifierSpec",
+    "DECONV_PREDICTOR_ID",
+    "DeconvClassifierResources",
+    "FittedClassifierArtifact",
+    "FittedDeconvMeta42Model",
+    "FittedPublishedModel",
+    "FittedSupervisedPanelModel",
+    "META42_STATE_COLS",
+    "ModalityRequirement",
+    "apply_calibration_head",
+    "build_all_32_classifiers",
+    "build_calibrated_prediction_result",
+    "build_comparator_classifiers",
+    "build_supervised_panel_classifiers",
+    "collect_required_genes",
+    "filter_cohort_to_modality_coverage",
+    "fit_calibration_head",
+    "load_consensus_meta42_resources",
+    "make_consensus_meta42_classifier",
+    "make_supervised_gene_panel_classifier",
+    "select_classifiers_by_name",
     # Signatures
     "compute_cyt_score",
     "compute_impres_score",
@@ -277,7 +348,14 @@ __all__ = [
     "compute_cd8_infiltrate_predictor",
     "benchmark_pseudobulk_deconvolution",
     # Evaluation
+    "BenchmarkConfig",
+    "BenchmarkSuiteOutput",
+    "CombinedPoolSpec",
+    "DEFAULT_IATLAS_COHORTS",
+    "DEFAULT_IATLAS_COMBINED_POOLS",
+    "StratumBenchmarkOutput",
     "apply_binary_threshold",
+    "assert_disjoint_train_test",
     "calculate_roc_auc",
     "calculate_roc_auc_bootstrap",
     "calculate_classification_bootstrap",
@@ -287,8 +365,10 @@ __all__ = [
     "evaluate_prediction",
     "evaluate_repeated_cv_predictions",
     "fit_binary_threshold",
-    "run_cohort_benchmark",
+    "run_benchmark",
+    "run_holdout_benchmark",
     "run_multi_cohort_benchmark",
+    "run_multi_stratum_benchmark",
     "standardize_prediction_scores",
     "standardize_with_reference_stats",
     "pool_cohort_stratum_data",
@@ -354,4 +434,3 @@ __all__ = [
     "CANONICAL_CANCER_ORDER",
     "get_canonical_cohort_order",
 ]
-
