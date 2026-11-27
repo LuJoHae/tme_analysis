@@ -108,6 +108,11 @@ def parse_args() -> argparse.Namespace:
         default=1000,
         help="Bootstrap resamples for 95%% confidence intervals (default: 1000).",
     )
+    parser.add_argument(
+        "--plot-only",
+        action="store_true",
+        help="Skip LOCO computation and regenerate all SVGs/PNGs directly from existing iatlas_benchmark_metrics.parquet.",
+    )
     return parser.parse_args()
 
 
@@ -643,119 +648,137 @@ def main() -> None:
     repo_root = find_repo_root()
     output_dir = args.output_dir if args.output_dir.is_absolute() else repo_root / args.output_dir
     output_dir.mkdir(parents=True, exist_ok=True)
-    stage3c_dir = _resolve_stage3c_dir(args.stage3c_dir, repo_root)
-
-    upstream_explicit = (
-        args.upstream_dir if args.upstream_dir.is_absolute() else repo_root / args.upstream_dir,
-        output_dir,
-    )
-    fallback_dirs = (repo_root / "output/benchmarks/iatlas_roc_auc",)
-
-    print(f"=== Evaluating {DISPLAY_NAME} via Strict 9-Trial LOCO CV ===")
-    new_resp_records, new_surv_records, new_dca_records = compute_loco_deconvolution_benchmarks(
-        repo_root=repo_root,
-        stage3c_dir=stage3c_dir,
-        n_bootstrap=args.n_bootstrap,
-    )
-
     resp_pq = output_dir / "iatlas_benchmark_metrics.parquet"
     resp_csv = output_dir / "iatlas_benchmark_metrics.csv"
-    match resolve_upstream_artifact(
-        "iatlas_benchmark_metrics.parquet",
-        ("3e1_benchmark_iatlas_icb_predictors", "3e4_update_texh_benchmark"),
-        explicit_dirs=upstream_explicit,
-        fallback_dirs=fallback_dirs,
-    ):
-        case Some(src_resp_pq):
-            existing_resp_df = pl.read_parquet(src_resp_pq)
-        case Nothing:
-            raise FileNotFoundError(f"Upstream iatlas_benchmark_metrics.parquet not found for {output_dir}")
 
-    filtered_resp_df = existing_resp_df.filter(pl.col("predictor_name") != PREDICTOR_ID).with_columns([
-        pl.when(pl.col("predictor_name").is_in(["MCP_CD8_T_cells", "TIDE_Inverted"]))
-        .then(pl.lit("Signature"))
-        .otherwise(pl.col("category"))
-        .alias("category"),
-        pl.when(pl.col("cancer_type") == "Clear Cell Renal Cell")
-        .then(pl.lit("Clear Cell Renal Cell Carcinoma"))
-        .otherwise(pl.col("cancer_type"))
-        .alias("cancer_type"),
-    ])
-    new_resp_df = pl.DataFrame(new_resp_records).with_columns(
-        pl.lit("Cell Deconvolution").alias("category")
-    )
-    updated_resp_df = pl.concat([filtered_resp_df, new_resp_df], how="diagonal_relaxed")
-    updated_resp_df.write_parquet(resp_pq)
-    updated_resp_df.write_csv(resp_csv)
-    print(f"Saved: {resp_pq} ({len(updated_resp_df)} records)")
+    if args.plot_only:
+        if not resp_pq.exists():
+            raise FileNotFoundError(f"--plot-only requested, but {resp_pq} does not exist.")
+        print(f"=== Loading existing 32-predictor LOCO metrics from {resp_pq} (--plot-only) ===")
+        updated_resp_df = pl.read_parquet(resp_pq)
+        pre_std_indiv = updated_resp_df.filter(
+            (pl.col("time_stratum") == "Pre")
+            & (pl.col("response_stratum") == "Standard")
+            & (pl.col("pooling_strategy") == "cohort")
+            & (~pl.col("cohort_id").str.ends_with("-Combined"))
+        )
+    else:
+        stage3c_dir = _resolve_stage3c_dir(args.stage3c_dir, repo_root)
 
-    # Export DerSimonian-Laird Random-Effects Meta-Analytic Summary across the 9 held-out LOCO cohorts
-    pre_std_indiv = updated_resp_df.filter(
-        (pl.col("time_stratum") == "Pre")
-        & (pl.col("response_stratum") == "Standard")
-        & (pl.col("pooling_strategy") == "cohort")
-        & (~pl.col("cohort_id").str.ends_with("-Combined"))
-    )
-    match summarize_cross_cohort_metrics(with_display_labels(pre_std_indiv), method="random_effects"):
-        case Success(meta_df):
-            meta_pq = output_dir / "iatlas_meta_analytic_summary.parquet"
-            meta_csv = output_dir / "iatlas_meta_analytic_summary.csv"
-            meta_df.write_parquet(meta_pq)
-            meta_df.write_csv(meta_csv)
-            print(f"Saved: {meta_pq} ({len(meta_df)} predictors)")
-            top3 = meta_df.head(3).select(["predictor_display", "roc_mean", "roc_lower", "roc_upper", "pr_mean", "pr_lower", "pr_upper"])
-            print("Top-3 Predictors (DerSimonian-Laird Random-Effects LOCO Meta-Analysis):")
-            print(top3)
-        case Failure(err):
-            print(f"Failed meta-analytic summary: {err}")
+        upstream_explicit = (
+            args.upstream_dir if args.upstream_dir.is_absolute() else repo_root / args.upstream_dir,
+            output_dir,
+        )
+        fallback_dirs = (repo_root / "output/benchmarks/iatlas_roc_auc",)
 
-    match compute_cohort_predictability(updated_resp_df):
-        case Success(pred_df):
-            pred_pq = output_dir / "cohort_predictability_metrics.parquet"
-            pred_csv = output_dir / "cohort_predictability_metrics.csv"
-            pred_df.write_parquet(pred_pq)
-            pred_df.write_csv(pred_csv)
-            print(f"Saved: {pred_pq} ({len(pred_df)} rows)")
-        case Failure(err):
-            print(f"Failed predictability: {err}")
+        print(f"=== Evaluating {DISPLAY_NAME} via Strict 9-Trial LOCO CV ===")
+        new_resp_records, new_surv_records, new_dca_records = compute_loco_deconvolution_benchmarks(
+            repo_root=repo_root,
+            stage3c_dir=stage3c_dir,
+            n_bootstrap=args.n_bootstrap,
+        )
 
-    # Update Survival & DCA Parquets if upstream exists
-    surv_pq = output_dir / "survival_benchmark_metrics.parquet"
-    surv_csv = output_dir / "survival_benchmark_metrics.csv"
-    match resolve_upstream_artifact(
-        "survival_benchmark_metrics.parquet",
-        ("3e3_benchmark_survival_and_dca", "3e4_update_texh_benchmark", "3e1_benchmark_iatlas_icb_predictors"),
-        explicit_dirs=upstream_explicit,
-        fallback_dirs=fallback_dirs,
-    ):
-        case Some(src_surv_pq) if new_surv_records:
-            existing_surv_df = pl.read_parquet(src_surv_pq).filter(pl.col("predictor_name") != PREDICTOR_ID)
-            updated_surv_df = pl.concat([existing_surv_df, pl.DataFrame(new_surv_records)], how="diagonal_relaxed")
-            updated_surv_df.write_parquet(surv_pq)
-            updated_surv_df.write_csv(surv_csv)
-        case _:
-            pass
+        match resolve_upstream_artifact(
+            "iatlas_benchmark_metrics.parquet",
+            ("3e1_benchmark_iatlas_icb_predictors", "3e4_update_texh_benchmark"),
+            explicit_dirs=upstream_explicit,
+            fallback_dirs=fallback_dirs,
+        ):
+            case Some(src_resp_pq):
+                existing_resp_df = pl.read_parquet(src_resp_pq)
+            case Nothing:
+                raise FileNotFoundError(f"Upstream iatlas_benchmark_metrics.parquet not found for {output_dir}")
 
-    dca_pq = output_dir / "dca_benchmark_metrics.parquet"
-    dca_csv = output_dir / "dca_benchmark_metrics.csv"
-    match resolve_upstream_artifact(
-        "dca_benchmark_metrics.parquet",
-        ("3e3_benchmark_survival_and_dca", "3e4_update_texh_benchmark", "3e1_benchmark_iatlas_icb_predictors"),
-        explicit_dirs=upstream_explicit,
-        fallback_dirs=fallback_dirs,
-    ):
-        case Some(src_dca_pq) if new_dca_records:
-            existing_dca_df = pl.read_parquet(src_dca_pq).filter(pl.col("strategy") != PREDICTOR_ID)
-            updated_dca_df = pl.concat([existing_dca_df, pl.DataFrame(new_dca_records)], how="diagonal_relaxed")
-            updated_dca_df.write_parquet(dca_pq)
-            updated_dca_df.write_csv(dca_csv)
-        case _:
-            pass
+        filtered_resp_df = existing_resp_df.filter(pl.col("predictor_name") != PREDICTOR_ID).with_columns([
+            pl.when(pl.col("predictor_name").is_in(["MCP_CD8_T_cells", "TIDE_Inverted"]))
+            .then(pl.lit("Signature"))
+            .otherwise(pl.col("category"))
+            .alias("category"),
+            pl.when(pl.col("cancer_type") == "Clear Cell Renal Cell")
+            .then(pl.lit("Clear Cell Renal Cell Carcinoma"))
+            .otherwise(pl.col("cancer_type"))
+            .alias("cancer_type"),
+        ])
+        new_resp_df = pl.DataFrame(new_resp_records).with_columns(
+            pl.lit("Cell Deconvolution").alias("category")
+        )
+        updated_resp_df = pl.concat([filtered_resp_df, new_resp_df], how="diagonal_relaxed")
+        updated_resp_df.write_parquet(resp_pq)
+        updated_resp_df.write_csv(resp_csv)
+        print(f"Saved: {resp_pq} ({len(updated_resp_df)} records)")
+
+        # Export DerSimonian-Laird Random-Effects Meta-Analytic Summary across the 9 held-out LOCO cohorts
+        pre_std_indiv = updated_resp_df.filter(
+            (pl.col("time_stratum") == "Pre")
+            & (pl.col("response_stratum") == "Standard")
+            & (pl.col("pooling_strategy") == "cohort")
+            & (~pl.col("cohort_id").str.ends_with("-Combined"))
+        )
+        match summarize_cross_cohort_metrics(with_display_labels(pre_std_indiv), method="random_effects"):
+            case Success(meta_df):
+                meta_pq = output_dir / "iatlas_meta_analytic_summary.parquet"
+                meta_csv = output_dir / "iatlas_meta_analytic_summary.csv"
+                meta_df.write_parquet(meta_pq)
+                meta_df.write_csv(meta_csv)
+                print(f"Saved: {meta_pq} ({len(meta_df)} predictors)")
+                top3 = meta_df.head(3).select(["predictor_display", "roc_mean", "roc_lower", "roc_upper", "pr_mean", "pr_lower", "pr_upper"])
+                print("Top-3 Predictors (DerSimonian-Laird Random-Effects LOCO Meta-Analysis):")
+                print(top3)
+            case Failure(err):
+                print(f"Failed meta-analytic summary: {err}")
+
+        match compute_cohort_predictability(updated_resp_df):
+            case Success(pred_df):
+                pred_pq = output_dir / "cohort_predictability_metrics.parquet"
+                pred_csv = output_dir / "cohort_predictability_metrics.csv"
+                pred_df.write_parquet(pred_pq)
+                pred_df.write_csv(pred_csv)
+                print(f"Saved: {pred_pq} ({len(pred_df)} rows)")
+            case Failure(err):
+                print(f"Failed predictability: {err}")
+
+        # Update Survival & DCA Parquets if upstream exists
+        surv_pq = output_dir / "survival_benchmark_metrics.parquet"
+        surv_csv = output_dir / "survival_benchmark_metrics.csv"
+        match resolve_upstream_artifact(
+            "survival_benchmark_metrics.parquet",
+            ("3e3_benchmark_survival_and_dca", "3e4_update_texh_benchmark", "3e1_benchmark_iatlas_icb_predictors"),
+            explicit_dirs=upstream_explicit,
+            fallback_dirs=fallback_dirs,
+        ):
+            case Some(src_surv_pq) if new_surv_records:
+                existing_surv_df = pl.read_parquet(src_surv_pq).filter(pl.col("predictor_name") != PREDICTOR_ID)
+                updated_surv_df = pl.concat([existing_surv_df, pl.DataFrame(new_surv_records)], how="diagonal_relaxed")
+                updated_surv_df.write_parquet(surv_pq)
+                updated_surv_df.write_csv(surv_csv)
+            case _:
+                pass
+
+        dca_pq = output_dir / "dca_benchmark_metrics.parquet"
+        dca_csv = output_dir / "dca_benchmark_metrics.csv"
+        match resolve_upstream_artifact(
+            "dca_benchmark_metrics.parquet",
+            ("3e3_benchmark_survival_and_dca", "3e4_update_texh_benchmark", "3e1_benchmark_iatlas_icb_predictors"),
+            explicit_dirs=upstream_explicit,
+            fallback_dirs=fallback_dirs,
+        ):
+            case Some(src_dca_pq) if new_dca_records:
+                existing_dca_df = pl.read_parquet(src_dca_pq).filter(pl.col("strategy") != PREDICTOR_ID)
+                updated_dca_df = pl.concat([existing_dca_df, pl.DataFrame(new_dca_records)], how="diagonal_relaxed")
+                updated_dca_df.write_parquet(dca_pq)
+                updated_dca_df.write_csv(dca_csv)
+            case _:
+                pass
 
     # Regenerate Publication Altair Figures
     print("\n=== Regenerating Publication Altair Figures ===")
+    has_loco_pool = (
+        "pooling_strategy" in updated_resp_df.columns
+        and "loco_standardized" in updated_resp_df["pooling_strategy"].cast(pl.String).to_list()
+    )
+    pool_strategy = "loco_standardized" if has_loco_pool else "standardized"
     primary_display_df = updated_resp_df.filter(
-        pl.col("pooling_strategy").is_in(["cohort", "standardized"])
+        pl.col("pooling_strategy").is_in(["cohort", pool_strategy])
     )
     pre_std_primary = primary_display_df.filter(
         (pl.col("time_stratum") == "Pre") & (pl.col("response_stratum") == "Standard")
@@ -778,12 +801,12 @@ def main() -> None:
     )
 
     heatmap_jobs = (
-        (pre_std_primary, "roc_auc", "Pre-Treatment Standard ICB Response (Multi-Omic, ROC-AUC)", "32 predictors across 9 clinical cohorts and 3 standardized pools", "fig_roc_auc_heatmap_pre_standard.svg"),
-        (pre_std_transcriptomic, "roc_auc", "Pre-Treatment Standard ICB Response (Transcriptomic Complete Matrix, ROC-AUC)", "28 RNA-seq gene expression predictors evaluated across 9 clinical cohorts and 3 standardized pools", "fig_roc_auc_heatmap_transcriptomic_pre_standard.svg"),
+        (pre_std_primary, "roc_auc", "Pre-Treatment Standard ICB Response (Multi-Omic, ROC-AUC)", "32 predictors across 9 clinical cohorts and 3 LOCO-standardized pools", "fig_roc_auc_heatmap_pre_standard.svg"),
+        (pre_std_transcriptomic, "roc_auc", "Pre-Treatment Standard ICB Response (Transcriptomic Complete Matrix, ROC-AUC)", "28 RNA-seq gene expression predictors evaluated across 9 clinical cohorts and 3 LOCO-standardized pools", "fig_roc_auc_heatmap_transcriptomic_pre_standard.svg"),
         (extreme_transcriptomic, "roc_auc", "Pre-Treatment Extreme ICB Response (Transcriptomic Complete Matrix, ROC-AUC)", "28 RNA-seq gene expression predictors evaluated across extreme responders (CR/PR vs PD)", "fig_roc_auc_heatmap_transcriptomic_pre_extreme.svg"),
         (extreme_primary, "roc_auc", "Pre-Treatment Extreme ICB Response (Multi-Omic, ROC-AUC)", "32 predictors evaluated across extreme responders (CR/PR vs PD)", "fig_roc_auc_heatmap_pre_extreme.svg"),
-        (pre_std_primary, "pr_auc", "Pre-Treatment Standard ICB Response (Multi-Omic, PR-AUC)", "32 predictors across 9 clinical cohorts and 3 standardized pools", "fig_pr_auc_heatmap_pre_standard.svg"),
-        (pre_std_transcriptomic, "pr_auc", "Pre-Treatment Standard ICB Response (Transcriptomic Complete Matrix, PR-AUC)", "28 RNA-seq gene expression predictors evaluated across 9 clinical cohorts and 3 standardized pools", "fig_pr_auc_heatmap_transcriptomic_pre_standard.svg"),
+        (pre_std_primary, "pr_auc", "Pre-Treatment Standard ICB Response (Multi-Omic, PR-AUC)", "32 predictors across 9 clinical cohorts and 3 LOCO-standardized pools", "fig_pr_auc_heatmap_pre_standard.svg"),
+        (pre_std_transcriptomic, "pr_auc", "Pre-Treatment Standard ICB Response (Transcriptomic Complete Matrix, PR-AUC)", "28 RNA-seq gene expression predictors evaluated across 9 clinical cohorts and 3 LOCO-standardized pools", "fig_pr_auc_heatmap_transcriptomic_pre_standard.svg"),
         (extreme_primary, "pr_auc", "Pre-Treatment Extreme ICB Response (Multi-Omic, PR-AUC)", "32 predictors evaluated across extreme responders (CR/PR vs PD)", "fig_pr_auc_heatmap_pre_extreme.svg"),
         (extreme_transcriptomic, "pr_auc", "Pre-Treatment Extreme ICB Response (Transcriptomic Complete Matrix, PR-AUC)", "28 RNA-seq gene expression predictors evaluated across extreme responders (CR/PR vs PD)", "fig_pr_auc_heatmap_transcriptomic_pre_extreme.svg"),
     )
