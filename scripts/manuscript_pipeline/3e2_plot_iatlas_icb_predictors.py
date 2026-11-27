@@ -96,8 +96,13 @@ def plot_baseline_figures(
     """Generate and export baseline discrimination heatmaps, forest plots, and bar charts."""
     print("\n--- Generating Publication Vector Figures (SVG) ---")
 
+    has_loco = (
+        "pooling_strategy" in results_df.columns
+        and "loco_standardized" in results_df["pooling_strategy"].cast(pl.String).to_list()
+    )
+    pool_strategy = "loco_standardized" if has_loco else "standardized"
     primary_display_df = results_df.filter(
-        pl.col("pooling_strategy").is_in(["cohort", "standardized"])
+        pl.col("pooling_strategy").is_in(["cohort", pool_strategy])
     )
     pre_std_primary = primary_display_df.filter(
         (pl.col("time_stratum") == "Pre") & (pl.col("response_stratum") == "Standard")
@@ -182,11 +187,17 @@ def plot_baseline_figures(
     for df_sub, metric, title, subtitle, filename, label in heatmap_specs:
         if not df_sub.is_empty():
             _export_svg(
-                create_auc_heatmap(df_sub, metric=metric, title=title, subtitle=subtitle),
+                create_auc_heatmap(
+                    df_sub,
+                    metric=metric,
+                    title=title,
+                    subtitle=subtitle,
+                    show_cancer_groups=True,
+                ),
                 output_dir / filename,
                 label,
                 target_width_mm=180.0,
-                min_font_size=10.0,
+                min_font_size=11.0,
             )
 
     pre_std_indiv = pre_std_primary.filter(
