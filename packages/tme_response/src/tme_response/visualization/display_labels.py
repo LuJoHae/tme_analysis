@@ -161,6 +161,41 @@ def get_cohort_display_label(
     return base_name
 
 
+def get_compact_cohort_display_label(
+    cohort_id: str,
+    cancer_type: str | None = None,
+    n_samples: int | None = None,
+    baseline_prevalence: float | None = None,
+    show_orr: bool = False,
+) -> str:
+    """Format a concise cohort label omitting redundant cancer type when grouped under a spanning header."""
+    meta = COHORT_METADATA_MAP.get(cohort_id)
+    if meta is not None:
+        c_type = (
+            normalize_cancer_type(cancer_type)
+            if cancer_type
+            else str(meta.get("cancer", "Pan Cancer"))
+        )
+        base_name = (
+            f"{meta['author']}, {meta['year']}"
+            if "author" in meta and "year" in meta
+            else f"{meta.get('prefix', 'Combined')} {c_type}"
+        )
+        canonical_n = n_samples if n_samples is not None and n_samples > 0 else meta.get("n")
+    else:
+        base_name = clean_string_remove_hyphens(cohort_id.replace("iAtlas", "").strip())
+        canonical_n = n_samples
+
+    orr_part = (
+        f", ORR={int(round(100.0 * baseline_prevalence))}%"
+        if show_orr and baseline_prevalence is not None and 0.0 < baseline_prevalence < 1.0
+        else ""
+    )
+    if canonical_n is not None and int(str(canonical_n)) > 0:
+        return f"{base_name} (n={canonical_n}{orr_part})"
+    return base_name
+
+
 def with_display_labels(
     df: pl.DataFrame,
     cohort_col: str = "cohort_id",
@@ -276,7 +311,7 @@ def get_canonical_cohort_order(
         meta = COHORT_METADATA_MAP.get(cid, {})
 
         is_combined = (
-            row.get("pooling_strategy") == "standardized"
+            row.get("pooling_strategy") in ("standardized", "loco_standardized")
             or cid.endswith("-Combined")
             or "prefix" in meta
             or "Combined" in label

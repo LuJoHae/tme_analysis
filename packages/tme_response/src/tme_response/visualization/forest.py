@@ -366,7 +366,8 @@ def create_combined_summary_forest_plot(
                 title="Mean ROC-AUC (95% CI)",
                 scale=alt.Scale(domain=roc_plot_domain),
                 axis=alt.Axis(
-                    values=[0.45, 0.50, 0.55, 0.60, 0.65, 0.70, 0.75, 0.80],
+                    tickCount=4,
+                    format=".2f",
                     labelFontSize=11,
                     titleFontSize=12.5,
                     titleFontWeight="bold",
@@ -416,7 +417,8 @@ def create_combined_summary_forest_plot(
                 title="Mean PR-AUC (95% CI)",
                 scale=alt.Scale(domain=pr_plot_domain),
                 axis=alt.Axis(
-                    values=[0.25, 0.30, 0.35, 0.40, 0.45, 0.50, 0.55, 0.60],
+                    tickCount=4,
+                    format=".2f",
                     labelFontSize=11,
                     titleFontSize=12.5,
                     titleFontWeight="bold",
