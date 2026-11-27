@@ -276,6 +276,68 @@ def test_renal_cell_carcinoma_full_string() -> None:
         assert not lbl.endswith("Clear Cell Renal Cell)")
 
 
+def test_pr_auc_heatmap_delta_coloring_two_decimal_and_loco_meta_sort() -> None:
+    """Verify PR-AUC heatmap uses ΔPR-AUC color scale, .2f formatting, loco_standardized pools, and DL meta-mean row sort."""
+    import json
+    from returns.result import Success
+    from tme_response.visualization.heatmap import create_auc_heatmap
+
+    # Predictor A has higher individual-cohort meta-mean (0.55) but artificially lower combined-pool PR-AUC (0.30);
+    # Predictor B has lower individual-cohort meta-mean (0.40) but artificially higher combined-pool PR-AUC (0.80).
+    df = pl.DataFrame({
+        "cohort_id": [
+            "Gide-iAtlas", "Rosenberg-iAtlas", "PanCancer-Combined",
+            "Gide-iAtlas", "Rosenberg-iAtlas", "PanCancer-Combined",
+        ],
+        "cancer_type": [
+            "Melanoma", "Urothelial Bladder", "Pan-Cancer",
+            "Melanoma", "Urothelial Bladder", "Pan-Cancer",
+        ],
+        "pooling_strategy": [
+            "cohort", "cohort", "loco_standardized",
+            "cohort", "cohort", "loco_standardized",
+        ],
+        "predictor_name": [
+            "Gene_CD8A", "Gene_CD8A", "Gene_CD8A",
+            "Gene_CTLA4", "Gene_CTLA4", "Gene_CTLA4",
+        ],
+        "category": ["Signature"] * 6,
+        "n_samples": [91, 298, 1015, 91, 298, 1015],
+        "roc_auc": [0.75, 0.65, 0.55, 0.55, 0.52, 0.85],
+        "roc_auc_ci_lower": [0.65, 0.58, 0.50, 0.45, 0.45, 0.80],
+        "roc_auc_ci_upper": [0.85, 0.72, 0.60, 0.65, 0.59, 0.90],
+        "pr_auc": [0.60, 0.40, 0.30, 0.42, 0.25, 0.80],
+        "pr_auc_ci_lower": [0.50, 0.32, 0.25, 0.32, 0.18, 0.75],
+        "pr_auc_ci_upper": [0.70, 0.48, 0.35, 0.52, 0.32, 0.85],
+        "baseline_prevalence": [0.538, 0.228, 0.314, 0.538, 0.228, 0.314],
+        "delta_pr_auc": [0.062, 0.172, -0.014, -0.118, 0.022, 0.486],
+        "p_value_prauc": [0.005, 0.004, 0.50, 0.40, 0.30, 0.001],
+        "p_value_vs_half": [0.001, 0.002, 0.20, 0.30, 0.40, 0.001],
+    })
+
+    res = create_auc_heatmap(df, metric="pr_auc", show_cancer_groups=True)
+    assert isinstance(res, Success)
+    spec = json.loads(res.unwrap().to_json())
+    spec_str = json.dumps(spec)
+
+    # 1. Exact 2-decimal formatting preserves trailing zeros ("0.60**", "0.40**", "0.30")
+    assert "0.60**" in spec_str
+    assert "0.40**" in spec_str
+    assert '"0.30"' in spec_str
+
+    # 2. Spanning group track labels LOCO pools cleanly
+    assert "Combined LOCO" in spec_str
+
+    # 3. Color scale uses clamped ΔPR-AUC centered at 0.0
+    assert '"domainMid": 0.0' in spec_str
+    assert '"clamp": true' in spec_str
+
+    # 4. Row y-sort places CD8A before CTLA4 (excluding the PanCancer-Combined pool from ranking)
+    main_spec = spec["vconcat"][1]["layer"][0]
+    y_sort = main_spec["encoding"]["y"]["sort"]
+    assert y_sort == ["CD8A (Single Gene)", "CTLA4 (Single Gene)"]
+
+
 
 
 
