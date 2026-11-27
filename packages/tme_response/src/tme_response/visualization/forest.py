@@ -21,12 +21,20 @@ def create_summary_forest_plot(
 ) -> Result[alt.Chart, str]:
     """Create a publication-grade Altair forest plot showing DerSimonian-Laird meta-analytic metric and 95% CI."""
     try:
-        is_pr = metric == "pr_auc"
-        default_title = (
-            "Cross-Cohort Summary Predictor Performance (Meta-Analytic PR-AUC ± 95% CI)"
-            if is_pr
-            else "Cross-Cohort Summary Predictor Performance (Meta-Analytic ROC-AUC ± 95% CI)"
-        )
+        metric_spec_map: dict[str, tuple[str, str, str, str, list[float], str]] = {
+            "roc_auc": ("roc_mean", "roc_lower", "roc_upper", "Mean ROC-AUC (95% CI)", [0.44, 0.80], "fixed_0.5"),
+            "pr_auc": ("pr_mean", "pr_lower", "pr_upper", "Mean PR-AUC (95% CI)", [0.25, 0.60], "prev"),
+            "mcc": ("mcc_mean", "mcc_lower", "mcc_upper", "Mean MCC (95% CI)", [-0.15, 0.45], "fixed_0.0"),
+            "f2_score": ("f2_mean", "f2_lower", "f2_upper", "Mean F2 Score (95% CI)", [0.20, 0.72], "f2_prev"),
+            "recall": ("recall_mean", "recall_lower", "recall_upper", "Mean Recall (95% CI)", [0.25, 0.85], "fixed_0.5"),
+            "precision": ("precision_mean", "precision_lower", "precision_upper", "Mean Precision (95% CI)", [0.20, 0.68], "prev"),
+            "accuracy": ("accuracy_mean", "accuracy_lower", "accuracy_upper", "Mean Accuracy (95% CI)", [0.38, 0.78], "fixed_0.5"),
+        }
+        if metric not in metric_spec_map:
+            return Failure(f"Unsupported summary forest metric: '{metric}'.")
+
+        m_mean_col, m_lo_col, m_hi_col, x_title, default_domain, ref_kind = metric_spec_map[metric]
+        default_title = f"Cross-Cohort Summary Predictor Performance ({x_title})"
         plot_title = title or default_title
 
         match summarize_cross_cohort_metrics(with_display_labels(benchmark_df), method=method):
@@ -38,20 +46,27 @@ def create_summary_forest_plot(
         pred_label_col = "predictor_display"
         summary_df = (
             meta_df.with_columns([
-                pl.col("pr_mean" if is_pr else "roc_mean").alias("mean_metric"),
-                pl.col("pr_lower" if is_pr else "roc_lower").alias("mean_ci_lower"),
-                pl.col("pr_upper" if is_pr else "roc_upper").alias("mean_ci_upper"),
+                pl.col(m_mean_col).alias("mean_metric"),
+                pl.col(m_lo_col).alias("mean_ci_lower"),
+                pl.col(m_hi_col).alias("mean_ci_upper"),
             ])
             .sort("mean_metric", descending=True)
         )
 
-        default_domain = [0.25, 0.60] if is_pr else [0.44, 0.80]
         plot_domain = domain if domain is not None else default_domain
-        ref_val = (
+        base_prev_val = (
             float(summary_df["baseline_prevalence"].to_numpy().mean())
-            if is_pr and not summary_df.is_empty()
-            else 0.50
+            if "baseline_prevalence" in summary_df.columns and not summary_df.is_empty()
+            else 0.314
         )
+        if ref_kind == "prev":
+            ref_val = base_prev_val
+        elif ref_kind == "f2_prev":
+            ref_val = (5.0 * base_prev_val) / (8.0 * base_prev_val + 1.0)
+        elif ref_kind == "fixed_0.0":
+            ref_val = 0.0
+        else:
+            ref_val = 0.50
 
         base = alt.Chart(summary_df).encode(
             y=alt.Y(
@@ -66,8 +81,9 @@ def create_summary_forest_plot(
         error_bars = base.mark_rule(strokeWidth=2).encode(
             x=alt.X(
                 "mean_ci_lower:Q",
-                title="Mean PR-AUC (95% CI)" if is_pr else "Mean ROC-AUC (95% CI)",
+                title=x_title,
                 scale=alt.Scale(domain=plot_domain),
+                axis=alt.Axis(tickCount=4, format=".2f"),
             ),
             x2="mean_ci_upper:Q",
         )
@@ -465,3 +481,191 @@ def create_combined_summary_forest_plot(
         return Success(combined)
     except Exception as exc:
         return Failure(f"Failed to create combined summary forest plot: {exc}")
+
+
+def create_multi_metric_summary_forest_plot(
+    benchmark_df: pl.DataFrame,
+    metrics: tuple[str, ...] = (
+        "roc_auc",
+        "pr_auc",
+        "mcc",
+        "f2_score",
+        "recall",
+        "precision",
+        "accuracy",
+    ),
+    title: str | None = "Pan-Cancer Meta-Analytic ICB Response Performance Across 7 Metrics",
+    panel_width: int = 144,
+    sort_by: str = "roc_auc",
+    spacing: int = 14,
+    method: MetaAggregationMethod = "random_effects",
+) -> Result[alt.HConcatChart, str]:
+    """Create a multi-panel side-by-side meta-analytic forest plot across all requested metrics."""
+    try:
+        if not metrics:
+            return Failure("At least one metric must be specified.")
+
+        match summarize_cross_cohort_metrics(with_display_labels(benchmark_df), method=method):
+            case Failure(err):
+                return Failure(err)
+            case Success(summary_df):
+                pass
+
+        panel_specs: dict[str, tuple[str, str, str, str, list[float], str]] = {
+            "roc_auc": ("roc_mean", "roc_lower", "roc_upper", "ROC-AUC (95% CI)", [0.42, 0.78], "fixed_0.5"),
+            "pr_auc": ("pr_mean", "pr_lower", "pr_upper", "PR-AUC (95% CI)", [0.20, 0.68], "prev"),
+            "mcc": ("mcc_mean", "mcc_lower", "mcc_upper", "MCC (95% CI)", [-0.15, 0.45], "fixed_0.0"),
+            "f2_score": ("f2_mean", "f2_lower", "f2_upper", "F2 Score (95% CI)", [0.20, 0.72], "f2_prev"),
+            "recall": ("recall_mean", "recall_lower", "recall_upper", "Recall (95% CI)", [0.22, 0.86], "fixed_0.5"),
+            "precision": ("precision_mean", "precision_lower", "precision_upper", "Precision (95% CI)", [0.20, 0.68], "prev"),
+            "accuracy": ("accuracy_mean", "accuracy_lower", "accuracy_upper", "Accuracy (95% CI)", [0.38, 0.78], "fixed_0.5"),
+        }
+
+        for m_name in metrics:
+            if m_name not in panel_specs:
+                return Failure(f"Unsupported metric '{m_name}' in create_multi_metric_summary_forest_plot.")
+
+        pred_label_col = "predictor_display"
+        sort_col_map = {k: v[0] for k, v in panel_specs.items()}
+        if sort_by == "alphabetical":
+            sorted_df = summary_df.sort(pred_label_col, descending=False)
+        else:
+            s_col = sort_col_map.get(sort_by, "roc_mean")
+            sorted_df = summary_df.sort(s_col, descending=True)
+
+        predictor_order = sorted_df[pred_label_col].to_list()
+        full_cov = sorted_df.filter(pl.col("n_cohorts") == sorted_df["n_cohorts"].max())
+        base_prev = float(
+            full_cov["baseline_prevalence"].mean()
+            if not full_cov.is_empty() and "baseline_prevalence" in full_cov.columns
+            else (sorted_df["baseline_prevalence"].mean() if "baseline_prevalence" in sorted_df.columns else 0.314)
+        )
+        f2_prev = (5.0 * base_prev) / (8.0 * base_prev + 1.0)
+
+        legend = alt.Legend(
+            orient="bottom",
+            direction="horizontal",
+            title="Biomarker Category",
+            titleOrient="left",
+            titleFontSize=12.5,
+            titleFontWeight="bold",
+            labelFontSize=11.5,
+            symbolSize=95,
+            padding=12,
+            columnPadding=18,
+        )
+
+        is_our_pred = alt.datum[pred_label_col] == "Deconvolution Inference (Our)"
+        is_our_tick = alt.datum.value == "Deconvolution Inference (Our)"
+
+        panels: list[alt.LayerChart] = []
+        for idx, m_key in enumerate(metrics):
+            mean_c, lo_c, hi_c, x_lbl, dom_default, ref_kind = panel_specs[m_key]
+            # Expand domain smoothly if any empirical mean or CI exceeds default bounds
+            emp_lo = float(min(sorted_df[lo_c].min() or dom_default[0], sorted_df[mean_c].min() or dom_default[0]))
+            emp_hi = float(max(sorted_df[hi_c].max() or dom_default[1], sorted_df[mean_c].max() or dom_default[1]))
+            d_lo = round(min(dom_default[0], emp_lo - 0.02), 2)
+            d_hi = round(max(dom_default[1], emp_hi + 0.02), 2)
+            dom = [d_lo, d_hi]
+            tick_vals = [d_lo, round(0.5 * (d_lo + d_hi), 2), d_hi]
+
+            if ref_kind == "prev":
+                ref_x = base_prev
+            elif ref_kind == "f2_prev":
+                ref_x = f2_prev
+            elif ref_kind == "fixed_0.0":
+                ref_x = 0.0
+            else:
+                ref_x = 0.50
+
+            y_enc = (
+                alt.Y(
+                    f"{pred_label_col}:N",
+                    title="Predictor / Biomarker",
+                    scale=alt.Scale(domain=predictor_order),
+                    axis=alt.Axis(
+                        labelLimit=380,
+                        minExtent=255,
+                        maxExtent=320,
+                        labelFontSize=11.5,
+                        labelFontWeight=alt.condition(is_our_tick, alt.value("bold"), alt.value("normal")),
+                        titleFontSize=13,
+                        titleFontWeight="bold",
+                        titlePadding=14,
+                    ),
+                )
+                if idx == 0
+                else alt.Y(
+                    f"{pred_label_col}:N",
+                    title=None,
+                    scale=alt.Scale(domain=predictor_order),
+                    axis=alt.Axis(labels=False, ticks=False, domain=False),
+                )
+            )
+
+            x_scale = alt.Scale(domain=dom, clamp=True, nice=False)
+            base_p = alt.Chart(sorted_df).encode(
+                y=y_enc,
+                color=alt.Color("category:N", title="Biomarker Category", legend=legend),
+            )
+
+            rules = base_p.mark_rule(clip=True).encode(
+                x=alt.X(
+                    f"{lo_c}:Q",
+                    title=x_lbl,
+                    scale=x_scale,
+                    axis=alt.Axis(
+                        values=tick_vals,
+                        format=".2f",
+                        labelFlush=False,
+                        labelFontSize=10.5,
+                        titleFontSize=11.5,
+                        titleFontWeight="bold",
+                        titlePadding=8,
+                    ),
+                ),
+                x2=f"{hi_c}:Q",
+                strokeWidth=alt.condition(is_our_pred, alt.value(2.8), alt.value(1.9)),
+            )
+
+            pts = base_p.mark_point(filled=True, opacity=1.0, clip=True).encode(
+                x=alt.X(f"{mean_c}:Q", scale=x_scale),
+                size=alt.condition(is_our_pred, alt.value(105), alt.value(65)),
+                stroke=alt.condition(is_our_pred, alt.value("#0F172A"), alt.value("transparent")),
+                strokeWidth=alt.condition(is_our_pred, alt.value(1.1), alt.value(0.0)),
+                tooltip=[
+                    pred_label_col,
+                    "category",
+                    alt.Tooltip(f"{mean_c}:Q", format=".3f", title=x_lbl),
+                    alt.Tooltip(f"{lo_c}:Q", format=".3f", title="95% CI Lower"),
+                    alt.Tooltip(f"{hi_c}:Q", format=".3f", title="95% CI Upper"),
+                    "n_cohorts",
+                ],
+            )
+
+            ref_rule = (
+                alt.Chart(pl.DataFrame({"x": [ref_x]}))
+                .mark_rule(strokeDash=[4, 4], color="#64748B", strokeWidth=1.4, clip=True)
+                .encode(x=alt.X("x:Q", scale=x_scale))
+            )
+
+            panels.append(
+                (ref_rule + rules + pts).properties(
+                    width=panel_width,
+                    height=alt.Step(25),
+                )
+            )
+
+        combined = (
+            alt.hconcat(*panels, spacing=spacing)
+            .resolve_scale(y="shared")
+            .resolve_legend(color="shared")
+        )
+        if title:
+            combined = combined.properties(
+                title=alt.TitleParams(text=title, fontSize=15, fontWeight="bold", anchor="start")
+            )
+
+        return Success(combined)
+    except Exception as exc:
+        return Failure(f"Failed to create multi-metric summary forest plot: {exc}")

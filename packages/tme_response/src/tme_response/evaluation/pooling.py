@@ -84,7 +84,7 @@ def pool_cohort_stratum_data(
         pooled_clin_dfs.append(prefixed_clin)
 
         for p in preds:
-            pred_cols = [c for c in ["sample_id", "score"] if c in p.predictions.columns]
+            pred_cols = [c for c in ["sample_id", "score", "binary_call"] if c in p.predictions.columns]
             stratum_pred_df = p.predictions.select(pred_cols).filter(
                 pl.col("sample_id").is_in(valid_ids)
             )
@@ -152,7 +152,8 @@ def pool_loco_predictions(
         )
         cohort_pred_map[cohort_id] = {}
         for p in preds:
-            sub_df = p.predictions.select(["sample_id", "score"]).filter(
+            keep_cols = [c for c in ["sample_id", "score", "binary_call"] if c in p.predictions.columns]
+            sub_df = p.predictions.select(keep_cols).filter(
                 pl.col("sample_id").is_in(valid_ids)
             )
             if not sub_df.is_empty():
@@ -183,12 +184,13 @@ def pool_loco_predictions(
 
             te_df = cohort_pred_map[held_out_cid][pred_name][1]
             te_z = (te_df["score"].to_numpy().astype(np.float64) - mu_tr) / denom
-            standardized_pieces.append(
-                pl.DataFrame({
-                    "sample_id": [f"{held_out_cid}::{sid}" for sid in te_df["sample_id"].to_list()],
-                    "score": te_z.tolist(),
-                })
-            )
+            piece_dict: dict[str, list[object]] = {
+                "sample_id": [f"{held_out_cid}::{sid}" for sid in te_df["sample_id"].to_list()],
+                "score": te_z.tolist(),
+            }
+            if "binary_call" in te_df.columns:
+                piece_dict["binary_call"] = te_df["binary_call"].fill_null(0).cast(pl.Int32).to_list()
+            standardized_pieces.append(pl.DataFrame(piece_dict))
         pooled_predictions.append(
             PredictionResult(
                 predictor_name=pred_name,
@@ -204,6 +206,7 @@ def compute_meta_analytic_auc(
     aucs: Sequence[float],
     ci_lowers: Sequence[float],
     ci_uppers: Sequence[float],
+    clip_bounds: tuple[float, float] = (0.0, 1.0),
 ) -> dict[str, float]:
     """Compute fixed-effect, DerSimonian-Laird random-effects, and unweighted meta-analytic summary metrics.
 
@@ -215,21 +218,23 @@ def compute_meta_analytic_auc(
     arr_upper = np.asarray(ci_uppers, dtype=np.float64)
     z_crit = 1.959963984540054
 
+    c_lo, c_hi = clip_bounds
     k = len(arr_auc)
     if k == 0:
+        mid = (c_lo + c_hi) / 2.0
         return {
-            "meta_auc_fixed": 0.5,
+            "meta_auc_fixed": mid,
             "meta_se_fixed": 0.0,
-            "meta_ci_lower_fixed": 0.5,
-            "meta_ci_upper_fixed": 0.5,
-            "meta_auc_random": 0.5,
+            "meta_ci_lower_fixed": mid,
+            "meta_ci_upper_fixed": mid,
+            "meta_auc_random": mid,
             "meta_se_random": 0.0,
-            "meta_ci_lower_random": 0.5,
-            "meta_ci_upper_random": 0.5,
-            "unweighted_mean": 0.5,
+            "meta_ci_lower_random": mid,
+            "meta_ci_upper_random": mid,
+            "unweighted_mean": mid,
             "unweighted_se": 0.0,
-            "unweighted_ci_lower": 0.5,
-            "unweighted_ci_upper": 0.5,
+            "unweighted_ci_lower": mid,
+            "unweighted_ci_upper": mid,
             "tau_squared": 0.0,
             "i_squared": 0.0,
             "p_heterogeneity": 1.0,
@@ -257,7 +262,10 @@ def compute_meta_analytic_auc(
             "p_heterogeneity": 1.0,
         }
 
-    se = np.maximum((arr_upper - arr_lower) / (2.0 * z_crit), 1e-4)
+    raw_se = (arr_upper - arr_lower) / (2.0 * z_crit)
+    valid_ses = raw_se[raw_se >= 1e-6]
+    boundary_se = float(max(np.median(valid_ses), 0.12)) if len(valid_ses) > 0 else 0.12
+    se = np.where(raw_se < 1e-6, boundary_se, np.maximum(raw_se, 0.015))
     w_fe = 1.0 / (se**2)
 
     sum_w = float(np.sum(w_fe))
@@ -284,19 +292,20 @@ def compute_meta_analytic_auc(
 
     i_sq = float(max(0.0, (q_stat - df) / q_stat) * 100.0) if q_stat > df and q_stat > 0 else 0.0
 
+    c_lo, c_hi = clip_bounds
     return {
         "meta_auc_fixed": theta_fe,
         "meta_se_fixed": se_fe,
-        "meta_ci_lower_fixed": float(np.clip(theta_fe - z_crit * se_fe, 0.0, 1.0)),
-        "meta_ci_upper_fixed": float(np.clip(theta_fe + z_crit * se_fe, 0.0, 1.0)),
+        "meta_ci_lower_fixed": float(np.clip(theta_fe - z_crit * se_fe, c_lo, c_hi)),
+        "meta_ci_upper_fixed": float(np.clip(theta_fe + z_crit * se_fe, c_lo, c_hi)),
         "meta_auc_random": theta_re,
         "meta_se_random": se_re,
-        "meta_ci_lower_random": float(np.clip(theta_re - z_crit * se_re, 0.0, 1.0)),
-        "meta_ci_upper_random": float(np.clip(theta_re + z_crit * se_re, 0.0, 1.0)),
+        "meta_ci_lower_random": float(np.clip(theta_re - z_crit * se_re, c_lo, c_hi)),
+        "meta_ci_upper_random": float(np.clip(theta_re + z_crit * se_re, c_lo, c_hi)),
         "unweighted_mean": uw_mean,
         "unweighted_se": se_uw,
-        "unweighted_ci_lower": float(np.clip(uw_mean - z_crit * se_uw, 0.0, 1.0)),
-        "unweighted_ci_upper": float(np.clip(uw_mean + z_crit * se_uw, 0.0, 1.0)),
+        "unweighted_ci_lower": float(np.clip(uw_mean - z_crit * se_uw, c_lo, c_hi)),
+        "unweighted_ci_upper": float(np.clip(uw_mean + z_crit * se_uw, c_lo, c_hi)),
         "tau_squared": tau_sq,
         "i_squared": i_sq,
         "p_heterogeneity": p_het,
@@ -383,6 +392,35 @@ def summarize_cross_cohort_metrics(
             sub_df["pr_auc_ci_upper"].to_list(),
         )
 
+        def _opt_meta(
+            val_col: str,
+            lo_col: str,
+            hi_col: str,
+            bounds: tuple[float, float] = (0.0, 1.0),
+            default_v: float = 0.5,
+        ) -> dict[str, float]:
+            if {val_col, lo_col, hi_col}.issubset(set(sub_df.columns)):
+                return compute_meta_analytic_auc(
+                    sub_df[val_col].to_list(),
+                    sub_df[lo_col].to_list(),
+                    sub_df[hi_col].to_list(),
+                    clip_bounds=bounds,
+                )
+            return {
+                pt_key: default_v,
+                lo_key: default_v,
+                hi_key: default_v,
+                "unweighted_mean": default_v,
+                "i_squared": 0.0,
+                "tau_squared": 0.0,
+            }
+
+        acc_meta = _opt_meta("accuracy", "accuracy_ci_lower", "accuracy_ci_upper", (0.0, 1.0), 0.5)
+        prec_meta = _opt_meta("precision", "precision_ci_lower", "precision_ci_upper", (0.0, 1.0), 0.5)
+        rec_meta = _opt_meta("recall", "recall_ci_lower", "recall_ci_upper", (0.0, 1.0), 0.5)
+        f2_meta = _opt_meta("f2_score", "f2_ci_lower", "f2_ci_upper", (0.0, 1.0), 0.388)
+        mcc_meta = _opt_meta("mcc", "mcc_ci_lower", "mcc_ci_upper", (-1.0, 1.0), 0.0)
+
         has_prev = "baseline_prevalence" in sub_df.columns
         has_n = "n_samples" in sub_df.columns
         if has_prev and has_n:
@@ -395,6 +433,7 @@ def summarize_cross_cohort_metrics(
         else:
             base_prev = 0.314
 
+        f2_base = (5.0 * base_prev) / (8.0 * base_prev + 1.0)
         total_n = int(np.sum(sub_df["n_samples"].to_numpy().astype(np.int64))) if has_n else int(sub_df.height)
         raw_name = str(key_vals[0])
         disp_name = str(key_vals[1]) if raw_pred_col != pred_disp_col else raw_name
@@ -418,6 +457,32 @@ def summarize_cross_cohort_metrics(
             "delta_pr_mean": pr_meta[pt_key] - base_prev,
             "delta_pr_lower": pr_meta[lo_key] - base_prev,
             "delta_pr_upper": pr_meta[hi_key] - base_prev,
+            "mcc_mean": mcc_meta[pt_key],
+            "mcc_lower": mcc_meta[lo_key],
+            "mcc_upper": mcc_meta[hi_key],
+            "mcc_unweighted_mean": mcc_meta["unweighted_mean"],
+            "mcc_i_squared": mcc_meta["i_squared"],
+            "f2_mean": f2_meta[pt_key],
+            "f2_lower": f2_meta[lo_key],
+            "f2_upper": f2_meta[hi_key],
+            "f2_unweighted_mean": f2_meta["unweighted_mean"],
+            "f2_i_squared": f2_meta["i_squared"],
+            "f2_baseline": f2_base,
+            "recall_mean": rec_meta[pt_key],
+            "recall_lower": rec_meta[lo_key],
+            "recall_upper": rec_meta[hi_key],
+            "recall_unweighted_mean": rec_meta["unweighted_mean"],
+            "recall_i_squared": rec_meta["i_squared"],
+            "precision_mean": prec_meta[pt_key],
+            "precision_lower": prec_meta[lo_key],
+            "precision_upper": prec_meta[hi_key],
+            "precision_unweighted_mean": prec_meta["unweighted_mean"],
+            "precision_i_squared": prec_meta["i_squared"],
+            "accuracy_mean": acc_meta[pt_key],
+            "accuracy_lower": acc_meta[lo_key],
+            "accuracy_upper": acc_meta[hi_key],
+            "accuracy_unweighted_mean": acc_meta["unweighted_mean"],
+            "accuracy_i_squared": acc_meta["i_squared"],
             "baseline_prevalence": base_prev,
             "n_cohorts": int(sub_df.height),
             "total_samples": total_n,

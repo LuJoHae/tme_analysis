@@ -18,6 +18,7 @@ from .display_labels import (
 from .forest import (
     create_cohort_predictability_forest_plot,
     create_combined_summary_forest_plot,
+    create_multi_metric_summary_forest_plot,
     create_pooling_comparison_chart,
     create_summary_forest_plot,
 )
@@ -50,6 +51,7 @@ __all__ = [
     "create_cancer_group_track",
     "create_summary_forest_plot",
     "create_combined_summary_forest_plot",
+    "create_multi_metric_summary_forest_plot",
     "create_cohort_predictability_forest_plot",
     "create_pooling_comparison_chart",
     "create_perturbation_decay_chart",

@@ -37,10 +37,13 @@ def create_cancer_group_track(
     ]
     sub_df = df.select(cols_to_select).unique()
 
-    has_loco_pool = (
-        "pooling_strategy" in sub_df.columns
-        and "loco_standardized" in sub_df["pooling_strategy"].cast(pl.String).to_list()
+    strat_vals = (
+        set(sub_df["pooling_strategy"].cast(pl.String).to_list())
+        if "pooling_strategy" in sub_df.columns
+        else set()
     )
+    has_loco_pool = "loco_standardized" in strat_vals
+    has_cv_pool = "cv_pooled" in strat_vals
 
     for row in sub_df.iter_rows(named=True):
         label = str(row.get(x_col) or row.get("cohort_id") or "")
@@ -49,7 +52,7 @@ def create_cancer_group_track(
         ctype = str(row.get("cancer_type") or "")
         meta = COHORT_METADATA_MAP.get(cid, {})
 
-        if strat in ("standardized", "loco_standardized") or "Combined" in label or "Combined" in cid or "prefix" in meta:
+        if strat in ("standardized", "loco_standardized", "cv_pooled") or "Combined" in label or "Combined" in cid or "prefix" in meta:
             group = "Combined Pools"
         elif ctype:
             group = normalize_cancer_type(ctype)
@@ -112,9 +115,13 @@ def create_cancer_group_track(
                 l1, l2 = "Urothelial", "Bladder"
             case "Combined Pools":
                 l1, l2 = (
-                    ("Combined LOCO", "Cohort Pools")
-                    if has_loco_pool
-                    else ("Combined Standardized", "Cohort Pools")
+                    ("Combined CV", "Cohort Pools")
+                    if has_cv_pool
+                    else (
+                        ("Combined LOCO", "Cohort Pools")
+                        if has_loco_pool
+                        else ("Combined Standardized", "Cohort Pools")
+                    )
                 )
             case _ if " " in grp:
                 parts = grp.split(" ", 1)
@@ -228,11 +235,18 @@ def create_auc_heatmap(
         # Enrich with human-readable display labels
         df_enriched = with_display_labels(benchmark_df)
 
-        p_col = (
-            "p_value_prauc"
-            if metric in ("pr_auc", "delta_pr_auc") and "p_value_prauc" in df_enriched.columns
-            else "p_value_vs_half"
-        )
+        p_col_map = {
+            "roc_auc": "p_value_vs_half",
+            "pr_auc": "p_value_prauc",
+            "delta_pr_auc": "p_value_prauc",
+            "mcc": "p_value_mcc",
+            "f2_score": "p_value_f2",
+            "recall": "p_value_recall",
+            "precision": "p_value_precision",
+            "accuracy": "p_value_accuracy",
+        }
+        cand_p = p_col_map.get(metric, "p_value_vs_half")
+        p_col = cand_p if cand_p in df_enriched.columns else "p_value_vs_half"
         has_p = p_col in df_enriched.columns
 
         formatted_val = pl.col(metric).map_elements(
@@ -252,7 +266,7 @@ def create_auc_heatmap(
 
         # Concise 1-to-1 per-cohort x-axis labels (using max-coverage n & ORR per cohort_id so multi-omic TMB subsets never split columns)
         if show_cancer_groups and "cohort_id" in df_annotated.columns:
-            show_orr = metric in ("pr_auc", "delta_pr_auc")
+            show_orr = metric in ("pr_auc", "delta_pr_auc", "precision", "f2_score")
             cid_to_axis_label: dict[str, str] = {}
             sort_cols = ["cohort_id"] + (["n_samples"] if "n_samples" in df_annotated.columns else [])
             cohort_ref_df = (
@@ -278,6 +292,11 @@ def create_auc_heatmap(
             x_col = "cohort_display" if "cohort_display" in df_annotated.columns else "cohort_id"
 
         y_col = "predictor_display" if "predictor_display" in df_annotated.columns else "predictor_name"
+        prev_expr = (
+            pl.col("baseline_prevalence").cast(pl.Float64)
+            if "baseline_prevalence" in df_annotated.columns
+            else pl.lit(0.314286)
+        )
 
         match metric:
             case "roc_auc":
@@ -287,20 +306,11 @@ def create_auc_heatmap(
                 color_title = "ROC-AUC"
                 text_color_cond = (alt.datum["_color_val"] > 0.70) | (alt.datum["_color_val"] < 0.40)
             case "pr_auc":
-                if "delta_pr_auc" in df_annotated.columns:
-                    df_annotated = df_annotated.with_columns(
-                        pl.col("delta_pr_auc").cast(pl.Float64).alias("_color_val")
-                    )
-                elif "baseline_prevalence" in df_annotated.columns:
-                    df_annotated = df_annotated.with_columns(
-                        (pl.col("pr_auc").cast(pl.Float64) - pl.col("baseline_prevalence").cast(pl.Float64)).alias(
-                            "_color_val"
-                        )
-                    )
-                else:
-                    df_annotated = df_annotated.with_columns(
-                        (pl.col("pr_auc").cast(pl.Float64) - 0.314286).alias("_color_val")
-                    )
+                df_annotated = (
+                    df_annotated.with_columns(pl.col("delta_pr_auc").cast(pl.Float64).alias("_color_val"))
+                    if "delta_pr_auc" in df_annotated.columns
+                    else df_annotated.with_columns((pl.col("pr_auc").cast(pl.Float64) - prev_expr).alias("_color_val"))
+                )
                 color_field = "_color_val"
                 color_scale = alt.Scale(scheme="redblue", domain=[-0.22, 0.28], domainMid=0.0, clamp=True)
                 color_title = "ΔPR-AUC"
@@ -311,6 +321,45 @@ def create_auc_heatmap(
                 color_scale = alt.Scale(scheme="redblue", domain=[-0.25, 0.35], domainMid=0.0, clamp=True)
                 color_title = "ΔPR-AUC"
                 text_color_cond = (alt.datum["_color_val"] > 0.18) | (alt.datum["_color_val"] < -0.13)
+            case "mcc":
+                df_annotated = df_annotated.with_columns(pl.col("mcc").cast(pl.Float64).alias("_color_val"))
+                color_field = "_color_val"
+                color_scale = alt.Scale(scheme="redblue", domain=[-0.35, 0.50], domainMid=0.0, clamp=True)
+                color_title = "MCC"
+                text_color_cond = (alt.datum["_color_val"] > 0.30) | (alt.datum["_color_val"] < -0.20)
+            case "f2_score":
+                f2_null_expr = (5.0 * prev_expr) / (8.0 * prev_expr + 1.0)
+                df_annotated = (
+                    df_annotated.with_columns(pl.col("delta_f2_score").cast(pl.Float64).alias("_color_val"))
+                    if "delta_f2_score" in df_annotated.columns
+                    else df_annotated.with_columns((pl.col("f2_score").cast(pl.Float64) - f2_null_expr).alias("_color_val"))
+                )
+                color_field = "_color_val"
+                color_scale = alt.Scale(scheme="redblue", domain=[-0.25, 0.25], domainMid=0.0, clamp=True)
+                color_title = "ΔF2 Score"
+                text_color_cond = (alt.datum["_color_val"] > 0.15) | (alt.datum["_color_val"] < -0.15)
+            case "recall":
+                df_annotated = df_annotated.with_columns(pl.col("recall").cast(pl.Float64).alias("_color_val"))
+                color_field = "_color_val"
+                color_scale = alt.Scale(scheme="redblue", domain=[0.15, 0.90], domainMid=0.50, clamp=True)
+                color_title = "Recall"
+                text_color_cond = (alt.datum["_color_val"] > 0.72) | (alt.datum["_color_val"] < 0.28)
+            case "precision":
+                df_annotated = (
+                    df_annotated.with_columns(pl.col("delta_precision").cast(pl.Float64).alias("_color_val"))
+                    if "delta_precision" in df_annotated.columns
+                    else df_annotated.with_columns((pl.col("precision").cast(pl.Float64) - prev_expr).alias("_color_val"))
+                )
+                color_field = "_color_val"
+                color_scale = alt.Scale(scheme="redblue", domain=[-0.22, 0.28], domainMid=0.0, clamp=True)
+                color_title = "ΔPrecision"
+                text_color_cond = (alt.datum["_color_val"] > 0.16) | (alt.datum["_color_val"] < -0.13)
+            case "accuracy":
+                df_annotated = df_annotated.with_columns(pl.col("accuracy").cast(pl.Float64).alias("_color_val"))
+                color_field = "_color_val"
+                color_scale = alt.Scale(scheme="redblue", domain=[0.30, 0.85], domainMid=0.50, clamp=True)
+                color_title = "Accuracy"
+                text_color_cond = (alt.datum["_color_val"] > 0.70) | (alt.datum["_color_val"] < 0.38)
             case _:
                 df_annotated = df_annotated.with_columns(pl.col(metric).cast(pl.Float64).alias("_color_val"))
                 color_field = "_color_val"
@@ -328,11 +377,21 @@ def create_auc_heatmap(
                 x_sort = None
 
         req_ci = {"roc_auc_ci_lower", "roc_auc_ci_upper", "pr_auc_ci_lower", "pr_auc_ci_upper"}
+        meta_col_lookup = {
+            "roc_auc": "roc_mean",
+            "pr_auc": "pr_mean",
+            "delta_pr_auc": "pr_mean",
+            "mcc": "mcc_mean",
+            "f2_score": "f2_mean",
+            "recall": "recall_mean",
+            "precision": "precision_mean",
+            "accuracy": "accuracy_mean",
+        }
         y_sort: list[str] | alt.EncodingSortField
         if req_ci.issubset(set(df_annotated.columns)):
             match summarize_cross_cohort_metrics(df_annotated, method="random_effects"):
                 case Success(meta_df) if not meta_df.is_empty():
-                    meta_sort_col = "pr_mean" if metric in ("pr_auc", "delta_pr_auc") else "roc_mean"
+                    meta_sort_col = meta_col_lookup.get(metric, "roc_mean")
                     meta_order = meta_df.sort(meta_sort_col, descending=True)[y_col].to_list()
                     present = set(meta_order)
                     extras = [

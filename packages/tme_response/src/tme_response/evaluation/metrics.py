@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from typing import Sequence
 import numpy as np
+import numpy.typing as npt
 import polars as pl
 from returns.result import Failure, Result, Success
 from sklearn.metrics import auc, brier_score_loss, precision_recall_curve, roc_auc_score
 
 from ..schemas import CohortBenchmarkResult, PredictionResult
+from ..types import PredictorCategory
 
 
 def calculate_roc_auc(y_true: Sequence[float], y_score: Sequence[float]) -> float:
@@ -208,6 +210,373 @@ def calculate_brier_score(y_true: Sequence[float], y_score: Sequence[float]) -> 
     return float(brier_score_loss(arr_true, prob_est))
 
 
+def fit_binary_threshold(
+    y_train: Sequence[float],
+    s_train: Sequence[float],
+) -> tuple[float, float, float]:
+    """Fit a zero-leakage standardized binary cutoff (mu_tr, sd_tr, tau_z) on training data only.
+
+    Combines 1D class-balanced logistic calibration with a training-split Youden-J grid search
+    along canonical positive responder polarity, bounded to [-0.75, +0.75] in training z-space
+    so noisy small training splits never flip biological sign or collapse to trivial all-0/all-1 calls.
+    """
+    y_arr = np.asarray(y_train, dtype=np.float64)
+    s_arr = np.asarray(s_train, dtype=np.float64)
+    finite = np.isfinite(y_arr) & np.isfinite(s_arr)
+    y_f = (y_arr[finite] == 1.0).astype(np.int32)
+    s_f = s_arr[finite]
+
+    if len(s_f) == 0:
+        return (0.0, 1.0, 0.0)
+
+    mu_tr = float(np.mean(s_f))
+    sd_raw = float(np.std(s_f))
+    sd_tr = sd_raw if sd_raw > 1e-8 else 1.0
+    z_tr = (s_f - mu_tr) / sd_tr
+
+    pos_mask = y_f == 1
+    neg_mask = y_f == 0
+    n_pos = int(np.sum(pos_mask))
+    n_neg = int(np.sum(neg_mask))
+    if n_pos < 1 or n_neg < 1 or sd_raw <= 1e-8:
+        return (mu_tr, sd_tr, 0.0)
+
+    # 1. Training-split Youden-J grid search along canonical positive polarity
+    grid = np.linspace(-0.75, 0.75, 61)
+    z_pos = z_tr[pos_mask][:, None]
+    z_neg = z_tr[neg_mask][:, None]
+    tpr_grid = np.mean(z_pos >= grid[None, :], axis=0)
+    fpr_grid = np.mean(z_neg >= grid[None, :], axis=0)
+    j_grid = tpr_grid - fpr_grid
+    best_j = float(np.max(j_grid))
+    best_candidates = grid[np.isclose(j_grid, best_j, atol=1e-9)]
+    # Break ties closest to 0.0
+    tau_youden = float(best_candidates[int(np.argmin(np.abs(best_candidates)))])
+
+    # 2. Exact 1D L2-regularized class-balanced logistic decision boundary via 2x2 Newton-Raphson
+    w_pos = float(len(y_f)) / (2.0 * float(n_pos))
+    w_neg = float(len(y_f)) / (2.0 * float(n_neg))
+    w_vec = np.where(pos_mask, w_pos, w_neg)
+    y_flt = y_f.astype(np.float64)
+    b0 = 0.0
+    b1 = 0.0
+    for _ in range(12):
+        eta = np.clip(b0 + b1 * z_tr, -30.0, 30.0)
+        prob = 1.0 / (1.0 + np.exp(-eta))
+        diff = w_vec * (prob - y_flt)
+        hess_w = w_vec * prob * (1.0 - prob)
+        g0 = float(np.sum(diff))
+        g1 = b1 + float(np.sum(diff * z_tr))
+        h00 = float(np.sum(hess_w)) + 1e-9
+        h01 = float(np.sum(hess_w * z_tr))
+        h11 = 1.0 + float(np.sum(hess_w * z_tr * z_tr))
+        det = h00 * h11 - h01 * h01
+        if det <= 1e-12:
+            break
+        step0 = (h11 * g0 - h01 * g1) / det
+        step1 = (-h01 * g0 + h00 * g1) / det
+        b0 -= step0
+        b1 -= step1
+        if abs(step0) + abs(step1) < 1e-9:
+            break
+
+    tau_logit = float(np.clip(-b0 / b1, -0.75, 0.75)) if b1 > 0.08 else 0.0
+
+    tau_z = float(np.clip(0.5 * tau_logit + 0.5 * tau_youden, -0.75, 0.75))
+    return (mu_tr, sd_tr, tau_z)
+
+
+def apply_binary_threshold(
+    s_eval: Sequence[float],
+    threshold_params: tuple[float, float, float],
+) -> npt.NDArray[np.int32]:
+    """Apply frozen training-split (mu_tr, sd_tr, tau_z) strictly pointwise to evaluation scores."""
+    mu_tr, sd_tr, tau_z = threshold_params
+    denom = sd_tr if sd_tr > 1e-8 else 1.0
+    z_ev = (np.asarray(s_eval, dtype=np.float64) - mu_tr) / denom
+    return (z_ev >= tau_z).astype(np.int32)
+
+
+def _confusion_counts_to_metrics(
+    tp: npt.NDArray[np.float64],
+    fp: npt.NDArray[np.float64],
+    fn: npt.NDArray[np.float64],
+    tn: npt.NDArray[np.float64],
+) -> tuple[
+    npt.NDArray[np.float64],
+    npt.NDArray[np.float64],
+    npt.NDArray[np.float64],
+    npt.NDArray[np.float64],
+    npt.NDArray[np.float64],
+]:
+    """Pure vectorized conversion of (TP, FP, FN, TN) arrays into (Accuracy, Precision, Recall, F2, MCC)."""
+    tot = np.maximum(tp + fp + fn + tn, 1.0)
+    acc = (tp + tn) / tot
+    prec = np.where((tp + fp) > 0.0, tp / np.maximum(tp + fp, 1.0), 0.0)
+    rec = np.where((tp + fn) > 0.0, tp / np.maximum(tp + fn, 1.0), 0.0)
+    f2_denom = 5.0 * tp + 4.0 * fn + fp
+    f2 = np.where(f2_denom > 0.0, (5.0 * tp) / np.maximum(f2_denom, 1.0), 0.0)
+    mcc_sq = (tp + fp) * (tp + fn) * (tn + fp) * (tn + fn)
+    mcc_denom = np.sqrt(np.maximum(mcc_sq, 0.0))
+    mcc = np.where(mcc_denom > 0.0, (tp * tn - fp * fn) / np.maximum(mcc_denom, 1.0), 0.0)
+    return acc, prec, rec, f2, mcc
+
+
+def calculate_classification_bootstrap(
+    y_true: Sequence[float],
+    y_pred: Sequence[int] | npt.NDArray[np.int32],
+    n_bootstrap: int = 1000,
+    alpha: float = 0.05,
+    seed: int = 42,
+) -> dict[str, float]:
+    """Vectorized bootstrap for Accuracy, Precision, Recall, F2, and MCC.
+
+    Accepts either a 1D binary call array of shape `(n,)` (LOCO / single split) or a 2D array
+    of shape `(n_repeats, n)` (repeated K-fold CV, resampling patients atomically across repeats).
+    """
+    y_arr = (np.asarray(y_true, dtype=np.float64) == 1.0).astype(np.float64)
+    n = len(y_arr)
+    prevalence = float(np.mean(y_arr)) if n > 0 else 0.5
+    f2_null = (5.0 * prevalence) / (8.0 * prevalence + 1.0)
+
+    pred_raw = np.asarray(y_pred, dtype=np.float64)
+    pred_mat = pred_raw[None, :] if pred_raw.ndim == 1 else pred_raw
+    n_repeats = pred_mat.shape[0]
+
+    # Confusion indicator matrix per repeat: shape (n_repeats, n, 4) -> [TP, FP, FN, TN]
+    y_row = y_arr[None, :]
+    ny_row = 1.0 - y_row
+    p_mat = (pred_mat >= 0.5).astype(np.float64)
+    np_mat = 1.0 - p_mat
+
+    tp_pt = np.sum(y_row * p_mat, axis=1)
+    fp_pt = np.sum(ny_row * p_mat, axis=1)
+    fn_pt = np.sum(y_row * np_mat, axis=1)
+    tn_pt = np.sum(ny_row * np_mat, axis=1)
+
+    acc_r, prec_r, rec_r, f2_r, mcc_r = _confusion_counts_to_metrics(tp_pt, fp_pt, fn_pt, tn_pt)
+    pt_acc = float(np.mean(acc_r))
+    pt_prec = float(np.mean(prec_r))
+    pt_rec = float(np.mean(rec_r))
+    pt_f2 = float(np.mean(f2_r))
+    pt_mcc = float(np.mean(mcc_r))
+
+    if n_bootstrap <= 0 or n == 0 or len(np.unique(y_arr)) < 2:
+        return {
+            "accuracy": pt_acc,
+            "accuracy_ci_lower": pt_acc,
+            "accuracy_ci_upper": pt_acc,
+            "p_value_accuracy": 1.0,
+            "precision": pt_prec,
+            "precision_ci_lower": pt_prec,
+            "precision_ci_upper": pt_prec,
+            "delta_precision": pt_prec - prevalence,
+            "p_value_precision": 1.0,
+            "recall": pt_rec,
+            "recall_ci_lower": pt_rec,
+            "recall_ci_upper": pt_rec,
+            "p_value_recall": 1.0,
+            "f2_score": pt_f2,
+            "f2_ci_lower": pt_f2,
+            "f2_ci_upper": pt_f2,
+            "f2_baseline": f2_null,
+            "delta_f2_score": pt_f2 - f2_null,
+            "p_value_f2": 1.0,
+            "mcc": pt_mcc,
+            "mcc_ci_lower": pt_mcc,
+            "mcc_ci_upper": pt_mcc,
+            "p_value_mcc": 1.0,
+        }
+
+    rng = np.random.default_rng(seed)
+    idx_mat = rng.choice(n, size=(n_bootstrap, n), replace=True)
+    # Vectorized row-wise bincount via one-hot / scatter_add
+    w_mat = np.zeros((n_bootstrap, n), dtype=np.float64)
+    rows = np.arange(n_bootstrap)[:, None]
+    np.add.at(w_mat, (rows, idx_mat), 1.0)
+
+    pos_counts = w_mat @ y_arr
+    valid = (pos_counts > 0.0) & (pos_counts < float(n))
+    w_valid = w_mat[valid]
+    if w_valid.shape[0] == 0:
+        return calculate_classification_bootstrap(y_true, y_pred, n_bootstrap=0)
+
+    b_valid = w_valid.shape[0]
+    acc_boot = np.zeros(b_valid, dtype=np.float64)
+    prec_boot = np.zeros(b_valid, dtype=np.float64)
+    rec_boot = np.zeros(b_valid, dtype=np.float64)
+    f2_boot = np.zeros(b_valid, dtype=np.float64)
+    mcc_boot = np.zeros(b_valid, dtype=np.float64)
+
+    for r_idx in range(n_repeats):
+        c_mat = np.column_stack([
+            y_arr * p_mat[r_idx],
+            (1.0 - y_arr) * p_mat[r_idx],
+            y_arr * np_mat[r_idx],
+            (1.0 - y_arr) * np_mat[r_idx],
+        ])
+        counts = w_valid @ c_mat
+        a_b, p_b, r_b, f_b, m_b = _confusion_counts_to_metrics(
+            counts[:, 0], counts[:, 1], counts[:, 2], counts[:, 3]
+        )
+        acc_boot += a_b / float(n_repeats)
+        prec_boot += p_b / float(n_repeats)
+        rec_boot += r_b / float(n_repeats)
+        f2_boot += f_b / float(n_repeats)
+        mcc_boot += m_b / float(n_repeats)
+
+    lo_q = 100.0 * (alpha / 2.0)
+    hi_q = 100.0 * (1.0 - alpha / 2.0)
+
+    def _ci_and_p(
+        boot_arr: npt.NDArray[np.float64],
+        null_val: float,
+    ) -> tuple[float, float, float]:
+        ci_lo = float(np.percentile(boot_arr, lo_q))
+        ci_hi = float(np.percentile(boot_arr, hi_q))
+        p_le = float(np.mean(boot_arr <= null_val))
+        p_ge = float(np.mean(boot_arr >= null_val))
+        p_two = float(min(1.0, 2.0 * min(p_le, p_ge)))
+        return ci_lo, ci_hi, p_two
+
+    acc_lo, acc_hi, acc_p = _ci_and_p(acc_boot, 0.50)
+    prec_lo, prec_hi, prec_p = _ci_and_p(prec_boot, prevalence)
+    rec_lo, rec_hi, rec_p = _ci_and_p(rec_boot, 0.50)
+    f2_lo, f2_hi, f2_p = _ci_and_p(f2_boot, f2_null)
+    mcc_lo, mcc_hi, mcc_p = _ci_and_p(mcc_boot, 0.00)
+
+    return {
+        "accuracy": pt_acc,
+        "accuracy_ci_lower": acc_lo,
+        "accuracy_ci_upper": acc_hi,
+        "p_value_accuracy": acc_p,
+        "precision": pt_prec,
+        "precision_ci_lower": prec_lo,
+        "precision_ci_upper": prec_hi,
+        "delta_precision": pt_prec - prevalence,
+        "p_value_precision": prec_p,
+        "recall": pt_rec,
+        "recall_ci_lower": rec_lo,
+        "recall_ci_upper": rec_hi,
+        "p_value_recall": rec_p,
+        "f2_score": pt_f2,
+        "f2_ci_lower": f2_lo,
+        "f2_ci_upper": f2_hi,
+        "f2_baseline": f2_null,
+        "delta_f2_score": pt_f2 - f2_null,
+        "p_value_f2": f2_p,
+        "mcc": pt_mcc,
+        "mcc_ci_lower": mcc_lo,
+        "mcc_ci_upper": mcc_hi,
+        "p_value_mcc": mcc_p,
+    }
+
+
+def evaluate_repeated_cv_predictions(
+    predictor_name: str,
+    category: PredictorCategory,
+    y_true: Sequence[float],
+    oof_scores_matrix: npt.NDArray[np.float64],
+    oof_calls_matrix: npt.NDArray[np.int32],
+    cohort_id: str,
+    cancer_type: str,
+    time_stratum: str = "Pre",
+    response_stratum: str = "Standard",
+    pooling_strategy: str = "cohort",
+    eval_protocol: str = "cv",
+    n_bootstrap: int = 1000,
+    seed: int = 42,
+) -> Result[CohortBenchmarkResult, str]:
+    """Evaluate R x K repeated out-of-fold score and binary-call matrices across all 7 metrics."""
+    try:
+        y_arr = np.asarray(y_true, dtype=np.float64)
+        if len(y_arr) == 0 or oof_scores_matrix.shape[1] != len(y_arr):
+            return Failure(f"Invalid CV array shape for {predictor_name} on {cohort_id}.")
+
+        n_total = len(y_arr)
+        n_resp = int(np.sum(y_arr == 1.0))
+        y_list = y_arr.tolist()
+
+        # Exact R-repeat mean for ROC-AUC, PR-AUC, and Brier
+        roc_r = [calculate_roc_auc(y_list, oof_scores_matrix[r].tolist()) for r in range(oof_scores_matrix.shape[0])]
+        pr_r = [calculate_pr_auc(y_list, oof_scores_matrix[r].tolist()) for r in range(oof_scores_matrix.shape[0])]
+        brier_r = [calculate_brier_score(y_list, oof_scores_matrix[r].tolist()) for r in range(oof_scores_matrix.shape[0])]
+
+        pt_roc = float(np.mean(roc_r))
+        pt_pr = float(np.mean(pr_r))
+        pt_brier = float(np.mean(brier_r))
+
+        # Patient-level bootstrap on standardized repeat-averaged out-of-fold score
+        z_repeats = np.zeros_like(oof_scores_matrix, dtype=np.float64)
+        for r in range(oof_scores_matrix.shape[0]):
+            sd_r = float(np.std(oof_scores_matrix[r]))
+            mu_r = float(np.mean(oof_scores_matrix[r]))
+            z_repeats[r] = (oof_scores_matrix[r] - mu_r) / (sd_r if sd_r > 1e-8 else 1.0)
+        mean_oof_score = np.mean(z_repeats, axis=0)
+        disc_boot = calculate_discrimination_bootstrap(
+            y_list, mean_oof_score.tolist(), n_bootstrap=n_bootstrap, seed=seed
+        )
+        roc_shift = pt_roc - disc_boot["roc_auc"]
+        pr_shift = pt_pr - disc_boot["pr_auc"]
+        prevalence = disc_boot["baseline_prevalence"]
+
+        cls_boot = calculate_classification_bootstrap(
+            y_list, oof_calls_matrix, n_bootstrap=n_bootstrap, seed=seed
+        )
+
+        return Success(
+            CohortBenchmarkResult(
+                cohort_id=cohort_id,
+                cancer_type=cancer_type,
+                predictor_name=predictor_name,
+                category=category,
+                n_samples=n_total,
+                n_responders=n_resp,
+                n_non_responders=n_total - n_resp,
+                time_stratum=time_stratum,
+                response_stratum=response_stratum,
+                roc_auc=pt_roc,
+                roc_auc_ci_lower=float(np.clip(disc_boot["roc_auc_ci_lower"] + roc_shift, 0.0, 1.0)),
+                roc_auc_ci_upper=float(np.clip(disc_boot["roc_auc_ci_upper"] + roc_shift, 0.0, 1.0)),
+                p_value_vs_half=disc_boot["p_value_vs_half"],
+                pr_auc=pt_pr,
+                pr_auc_ci_lower=float(np.clip(disc_boot["pr_auc_ci_lower"] + pr_shift, 0.0, 1.0)),
+                pr_auc_ci_upper=float(np.clip(disc_boot["pr_auc_ci_upper"] + pr_shift, 0.0, 1.0)),
+                baseline_prevalence=prevalence,
+                delta_pr_auc=pt_pr - prevalence,
+                p_value_prauc=disc_boot["p_value_prauc"],
+                accuracy=cls_boot["accuracy"],
+                accuracy_ci_lower=cls_boot["accuracy_ci_lower"],
+                accuracy_ci_upper=cls_boot["accuracy_ci_upper"],
+                p_value_accuracy=cls_boot["p_value_accuracy"],
+                precision=cls_boot["precision"],
+                precision_ci_lower=cls_boot["precision_ci_lower"],
+                precision_ci_upper=cls_boot["precision_ci_upper"],
+                delta_precision=cls_boot["delta_precision"],
+                p_value_precision=cls_boot["p_value_precision"],
+                recall=cls_boot["recall"],
+                recall_ci_lower=cls_boot["recall_ci_lower"],
+                recall_ci_upper=cls_boot["recall_ci_upper"],
+                p_value_recall=cls_boot["p_value_recall"],
+                f2_score=cls_boot["f2_score"],
+                f2_ci_lower=cls_boot["f2_ci_lower"],
+                f2_ci_upper=cls_boot["f2_ci_upper"],
+                f2_baseline=cls_boot["f2_baseline"],
+                delta_f2_score=cls_boot["delta_f2_score"],
+                p_value_f2=cls_boot["p_value_f2"],
+                mcc=cls_boot["mcc"],
+                mcc_ci_lower=cls_boot["mcc_ci_lower"],
+                mcc_ci_upper=cls_boot["mcc_ci_upper"],
+                p_value_mcc=cls_boot["p_value_mcc"],
+                eval_protocol=eval_protocol,
+                pooling_strategy=pooling_strategy,
+                brier_score=pt_brier,
+            )
+        )
+    except Exception as exc:
+        return Failure(f"Repeated CV evaluation failed for {predictor_name} on {cohort_id}: {exc}")
+
+
 def evaluate_prediction(
     prediction: PredictionResult,
     clinical_df: pl.DataFrame,
@@ -217,8 +586,9 @@ def evaluate_prediction(
     response_stratum: str = "Standard",
     pooling_strategy: str = "cohort",
     n_bootstrap: int = 1000,
+    eval_protocol: str = "loco",
 ) -> Result[CohortBenchmarkResult, str]:
-    """Join predictions with clinical binary response and calculate discrimination metrics."""
+    """Join predictions with clinical binary response and calculate discrimination + classification metrics."""
     try:
         joined = prediction.predictions.join(
             clinical_df.select([pl.col("sample_id"), pl.col("response_binary")]),
@@ -232,11 +602,20 @@ def evaluate_prediction(
         y_true = joined["response_binary"].to_list()
         y_score = joined["score"].to_list()
 
+        if "binary_call" in joined.columns:
+            y_calls = joined["binary_call"].fill_null(0).cast(pl.Int32).to_numpy()
+        else:
+            s_np = np.asarray(y_score, dtype=np.float64)
+            y_calls = (s_np >= float(np.mean(s_np))).astype(np.int32)
+
         n_resp = int(sum(y_true))
         n_total = len(y_true)
 
         disc_res = calculate_discrimination_bootstrap(
             y_true, y_score, n_bootstrap=n_bootstrap
+        )
+        cls_res = calculate_classification_bootstrap(
+            y_true, y_calls, n_bootstrap=n_bootstrap
         )
         brier = calculate_brier_score(y_true, y_score)
 
@@ -261,6 +640,30 @@ def evaluate_prediction(
                 baseline_prevalence=disc_res["baseline_prevalence"],
                 delta_pr_auc=disc_res["delta_pr_auc"],
                 p_value_prauc=disc_res["p_value_prauc"],
+                accuracy=cls_res["accuracy"],
+                accuracy_ci_lower=cls_res["accuracy_ci_lower"],
+                accuracy_ci_upper=cls_res["accuracy_ci_upper"],
+                p_value_accuracy=cls_res["p_value_accuracy"],
+                precision=cls_res["precision"],
+                precision_ci_lower=cls_res["precision_ci_lower"],
+                precision_ci_upper=cls_res["precision_ci_upper"],
+                delta_precision=cls_res["delta_precision"],
+                p_value_precision=cls_res["p_value_precision"],
+                recall=cls_res["recall"],
+                recall_ci_lower=cls_res["recall_ci_lower"],
+                recall_ci_upper=cls_res["recall_ci_upper"],
+                p_value_recall=cls_res["p_value_recall"],
+                f2_score=cls_res["f2_score"],
+                f2_ci_lower=cls_res["f2_ci_lower"],
+                f2_ci_upper=cls_res["f2_ci_upper"],
+                f2_baseline=cls_res["f2_baseline"],
+                delta_f2_score=cls_res["delta_f2_score"],
+                p_value_f2=cls_res["p_value_f2"],
+                mcc=cls_res["mcc"],
+                mcc_ci_lower=cls_res["mcc_ci_lower"],
+                mcc_ci_upper=cls_res["mcc_ci_upper"],
+                p_value_mcc=cls_res["p_value_mcc"],
+                eval_protocol=eval_protocol,
                 pooling_strategy=pooling_strategy,
                 brier_score=brier,
             )

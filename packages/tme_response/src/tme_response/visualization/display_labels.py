@@ -311,7 +311,7 @@ def get_canonical_cohort_order(
         meta = COHORT_METADATA_MAP.get(cid, {})
 
         is_combined = (
-            row.get("pooling_strategy") in ("standardized", "loco_standardized")
+            row.get("pooling_strategy") in ("standardized", "loco_standardized", "cv_pooled")
             or cid.endswith("-Combined")
             or "prefix" in meta
             or "Combined" in label

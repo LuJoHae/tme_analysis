@@ -67,6 +67,30 @@ class CohortBenchmarkResult(BaseModel):
     baseline_prevalence: float = 0.5
     delta_pr_auc: float = 0.0
     p_value_prauc: float = 1.0
+    accuracy: float = 0.5
+    accuracy_ci_lower: float = 0.5
+    accuracy_ci_upper: float = 0.5
+    p_value_accuracy: float = 1.0
+    precision: float = 0.5
+    precision_ci_lower: float = 0.0
+    precision_ci_upper: float = 1.0
+    delta_precision: float = 0.0
+    p_value_precision: float = 1.0
+    recall: float = 0.5
+    recall_ci_lower: float = 0.0
+    recall_ci_upper: float = 1.0
+    p_value_recall: float = 1.0
+    f2_score: float = 0.0
+    f2_ci_lower: float = 0.0
+    f2_ci_upper: float = 1.0
+    f2_baseline: float = 0.388
+    delta_f2_score: float = 0.0
+    p_value_f2: float = 1.0
+    mcc: float = 0.0
+    mcc_ci_lower: float = 0.0
+    mcc_ci_upper: float = 0.0
+    p_value_mcc: float = 1.0
+    eval_protocol: str = "loco"
     pooling_strategy: str = "cohort"
     brier_score: float
 

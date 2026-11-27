@@ -5,12 +5,16 @@ from .dca import (
     calibrate_probabilities,
 )
 from .metrics import (
+    apply_binary_threshold,
     calculate_brier_score,
+    calculate_classification_bootstrap,
     calculate_discrimination_bootstrap,
     calculate_pr_auc,
     calculate_roc_auc,
     calculate_roc_auc_bootstrap,
     evaluate_prediction,
+    evaluate_repeated_cv_predictions,
+    fit_binary_threshold,
 )
 from .pooling import (
     MetaAggregationMethod,
@@ -34,12 +38,16 @@ from .survival import (
 )
 
 __all__ = [
+    "apply_binary_threshold",
     "calculate_roc_auc",
     "calculate_roc_auc_bootstrap",
+    "calculate_classification_bootstrap",
     "calculate_discrimination_bootstrap",
     "calculate_pr_auc",
     "calculate_brier_score",
     "evaluate_prediction",
+    "evaluate_repeated_cv_predictions",
+    "fit_binary_threshold",
     "run_cohort_benchmark",
     "run_multi_cohort_benchmark",
     "standardize_prediction_scores",
