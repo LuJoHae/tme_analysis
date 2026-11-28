@@ -37,8 +37,15 @@ def linearize_samplewise_tpm(
     )
     norm_method = str(uns_meta.get("normalization_method", "")).lower()
     expr_type = str(uns_meta.get("expression_type", "")).lower()
+    explicit_log_flag = bool(uns_meta.get("log1p_transformed")) or ("log1p" in uns_meta)
+    log_base_val = uns_meta.get("log_base")
 
-    meta_says_log = ("log" in norm_scale) or ("log" in norm_method) or ("log" in expr_type)
+    meta_says_log = (
+        explicit_log_flag
+        or ("log" in norm_scale)
+        or ("log" in norm_method)
+        or ("log" in expr_type)
+    )
     meta_says_linear = norm_scale in {"linear", "raw_counts"} or norm_method in {
         "tpm",
         "fpkm",
@@ -52,11 +59,14 @@ def linearize_samplewise_tpm(
         not meta_says_linear and clean.shape[1] >= 200 and max_val < 40.0 and min_val >= -1e-6
     )
 
+    explicit_base2 = str(log_base_val) in {"2", "2.0"} or ("log2" in norm_scale) or ("log2" in norm_method)
     is_natural_log = (
         is_log_scale
-        and ("log2" not in norm_scale)
-        and ("log2" not in norm_method)
-        and any(tok in f"{norm_scale} {norm_method}" for tok in ("log1p", "ln"))
+        and not explicit_base2
+        and (
+            any(tok in f"{norm_scale} {norm_method}" for tok in ("log1p", "ln"))
+            or (explicit_log_flag and log_base_val is None)
+        )
     )
     lin_mat = (
         np.maximum(np.expm1(np.clip(clean, 0.0, 22.0)), 0.0)

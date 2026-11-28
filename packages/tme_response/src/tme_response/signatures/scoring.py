@@ -8,7 +8,7 @@ from numpy.typing import NDArray
 import polars as pl
 from returns.maybe import Maybe, Nothing, Some
 from returns.result import Failure, Result, Success
-from sklearn.decomposition import PCA
+from sklearn.decomposition import PCA  # type: ignore[import-untyped]
 
 from tme_datasets.genesets.collections import AYERS_T_CELL_INFLAMED_GEP
 

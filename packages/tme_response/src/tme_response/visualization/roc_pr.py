@@ -9,7 +9,7 @@ import altair as alt
 import numpy as np
 import polars as pl
 from returns.result import Failure, Result, Success
-from sklearn.metrics import precision_recall_curve, roc_curve
+from sklearn.metrics import precision_recall_curve, roc_curve  # type: ignore[import-untyped]
 
 
 def create_roc_chart(

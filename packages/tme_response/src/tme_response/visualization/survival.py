@@ -241,7 +241,8 @@ def create_dca_net_benefit_chart(
         model_strategies = [s for s in strategies if s not in ("Treat All", "Treat None")]
 
         # Determine y scale range
-        max_nb = float(mapped_dca["net_benefit"].max())
+        raw_max_nb = mapped_dca["net_benefit"].cast(pl.Float64).max()
+        max_nb = float(str(raw_max_nb)) if raw_max_nb is not None else 0.35
         y_max = max(0.40, round(max_nb + 0.05, 2))
 
         # Model lines
