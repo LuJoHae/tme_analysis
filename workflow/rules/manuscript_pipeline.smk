@@ -21,7 +21,6 @@ MP_3D_DIR = f"{MP_OUT}/3d_curate_expert_gene_list"
 MP_3E1_DIR = f"{MP_OUT}/3e1_benchmark_iatlas_icb_predictors"
 MP_3E2_DIR = f"{MP_OUT}/3e2_run_hpo_pipeline"
 MP_3E3_DIR = f"{MP_OUT}/3e3_benchmark_survival_and_dca"
-MP_3E4_DIR = f"{MP_OUT}/3e4_update_texh_benchmark"
 MP_3E5_DIR = f"{MP_OUT}/3e5_integrate_deconvolution_our"
 
 MP_4A2_DIR = f"{MP_OUT}/4a2_generate_combined_figures"
@@ -340,29 +339,10 @@ rule mp_3e3_benchmark_survival_and_dca:
         """
 
 
-rule mp_3e4_update_texh_benchmark:
-    input:
-        script="scripts/manuscript_pipeline/3e4_update_texh_benchmark.py",
-        metrics=f"{MP_3E1_DIR}/iatlas_benchmark_metrics.parquet",
-        survival=f"{MP_3E3_DIR}/survival_benchmark_metrics.parquet",
-        dca=f"{MP_3E3_DIR}/dca_benchmark_metrics.parquet",
-    output:
-        metrics=f"{MP_3E4_DIR}/iatlas_benchmark_metrics.parquet",
-        survival=f"{MP_3E4_DIR}/survival_benchmark_metrics.parquet",
-        dca=f"{MP_3E4_DIR}/dca_benchmark_metrics.parquet",
-    params:
-        upstream_dir=MP_3E1_DIR,
-        out_dir=MP_3E4_DIR,
-    shell:
-        """
-        set -euo pipefail
-        python {input.script} --upstream-dir {params.upstream_dir} --output-dir {params.out_dir}
-        """
-
-
 rule mp_3e5_integrate_deconvolution_our:
     input:
         script="scripts/manuscript_pipeline/3e5_integrate_deconvolution_our.py",
+        stage3b_phi=f"{MP_3B_DIR}/unified_reference_phi_meta.parquet",
         metrics=f"{MP_3E1_DIR}/iatlas_benchmark_metrics.parquet",
         metrics_cv=f"{MP_3E1_DIR}/iatlas_benchmark_metrics_cv.parquet",
         survival=f"{MP_3E3_DIR}/survival_benchmark_metrics.parquet",
@@ -386,11 +366,12 @@ rule mp_3e5_integrate_deconvolution_our:
         cv_multi_forest_svg=f"{MP_3E5_DIR}/cv/fig_multi_metric_forest_summary_pre_standard.svg",
     params:
         upstream_dir=MP_3E1_DIR,
+        stage3c_dir=MP_3C_DIR,
         out_dir=MP_3E5_DIR,
     shell:
         """
         set -euo pipefail
-        python {input.script} --upstream-dir {params.upstream_dir} --output-dir {params.out_dir}
+        python {input.script} --full-32 --stage3c-dir {params.stage3c_dir} --upstream-dir {params.upstream_dir} --output-dir {params.out_dir}
         """
 
 
