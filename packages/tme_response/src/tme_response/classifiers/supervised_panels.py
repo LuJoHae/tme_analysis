@@ -1,18 +1,22 @@
-"""Supervised L2-regularized LogisticRegression multi-gene and multi-omic panel classifiers."""
+"""Supervised L2-regularized LogisticRegression multi-gene and multi-omic panel classifiers.
+
+Treated with strict optimization and calibration parity alongside `Deconvolution_Inference_Our`:
+- Identical `SHARED_SUPERVISED_C_GRID = (0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 1.0)`
+- Identical `prepare_symmetric_scaler_and_weights` & `fit_l2_logistic_model` (no asymmetric train/test FWL drift)
+- Identical inner `GroupKFold` / `StratifiedKFold` OOF coverage guard and z-scale `CalibrationParams` alignment
+"""
 
 from __future__ import annotations
 
 from typing import Sequence
-import warnings
 import numpy as np
 import numpy.typing as npt
 import polars as pl
 from pydantic import BaseModel, ConfigDict
 from returns.maybe import Maybe, Nothing, Some
 from returns.result import Failure, Result, Success
-from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import roc_auc_score
-from sklearn.model_selection import GroupKFold, StratifiedKFold
+from sklearn.metrics import roc_auc_score  # type: ignore[import-untyped]
+from sklearn.model_selection import GroupKFold, StratifiedKFold  # type: ignore[import-untyped]
 
 from tme_datasets.genesets.collections import AYERS_T_CELL_INFLAMED_GEP
 
@@ -38,6 +42,11 @@ from ..signatures.compass_baselines import (
 )
 from ..signatures.ipres import IPRES_CORE_GENES
 from ..types import PredictorCategory
+from .deconvolution import (
+    SHARED_SUPERVISED_C_GRID,
+    fit_l2_logistic_model,
+    prepare_symmetric_scaler_and_weights,
+)
 from .protocol import (
     CalibrationParams,
     ClassifierSpec,
@@ -48,7 +57,8 @@ from .protocol import (
 
 
 class FittedSupervisedPanelModel(BaseModel):
-    """Frozen L2-regularized linear model weights and feature scalers learned on training data."""
+    """Frozen L2-regularized linear model weights, symmetric feature scalers, and training logit scale."""
+
     model_config = ConfigDict(frozen=True)
 
     feature_names: tuple[str, ...]
@@ -57,6 +67,8 @@ class FittedSupervisedPanelModel(BaseModel):
     scaler_scale: tuple[float, ...]
     coef: tuple[float, ...]
     intercept: float
+    logit_train_mean: float
+    logit_train_std: float
 
 
 def _extract_panel_features(
@@ -64,7 +76,7 @@ def _extract_panel_features(
     feature_genes: Sequence[str],
     include_tmb: bool,
 ) -> Result[tuple[list[str], npt.NDArray[np.float64]], str]:
-    """Extract pointwise `log2(TPM + 1)` gene columns (+ optional `log10(TMB + 1)`) for a cohort."""
+    """Extract pointwise `log2(TPM + 1)` + sample-relative gene coordinates (+ optional `log10(TMB + 1)`)."""
     if cohort.expression_tpm.is_empty():
         return Failure(f"Cohort '{cohort.cohort_id}' has empty expression matrix.")
 
@@ -73,10 +85,14 @@ def _extract_panel_features(
     if not avail_genes:
         return Failure(f"None of requested panel genes present in '{cohort.cohort_id}'.")
 
-    expr_df = cohort.expression_tpm.select(["sample_id", *feature_genes] if all(g in cols for g in feature_genes) else [
-        pl.col("sample_id"),
-        *(pl.col(g) if g in cols else pl.lit(0.0).alias(g) for g in feature_genes),
-    ])
+    expr_df = cohort.expression_tpm.select(
+        ["sample_id", *feature_genes]
+        if all(g in cols for g in feature_genes)
+        else [
+            pl.col("sample_id"),
+            *(pl.col(g) if g in cols else pl.lit(0.0).alias(g) for g in feature_genes),
+        ]
+    )
 
     if include_tmb:
         match cohort.tmb_scores:
@@ -89,64 +105,26 @@ def _extract_panel_features(
                 if joined.is_empty():
                     return Failure(f"No intersecting RNA + TMB samples in '{cohort.cohort_id}'.")
                 sids = joined["sample_id"].to_list()
-                g_mat = np.log2(np.clip(joined.select(list(feature_genes)).to_numpy().astype(np.float64), 0.0, None) + 1.0)
-                t_vec = np.log10(np.clip(joined["tmb_per_mb"].to_numpy().astype(np.float64), 0.0, None) + 1.0).reshape(-1, 1)
-                return Success((sids, np.hstack([np.nan_to_num(g_mat, nan=0.0), np.nan_to_num(t_vec, nan=0.0)])))
+                g_mat = np.nan_to_num(
+                    np.log2(np.clip(joined.select(list(feature_genes)).to_numpy().astype(np.float64), 0.0, None) + 1.0),
+                    nan=0.0,
+                )
+                g_rel = g_mat - np.mean(g_mat, axis=1, keepdims=True)
+                t_vec = np.nan_to_num(
+                    np.log10(np.clip(joined["tmb_per_mb"].to_numpy().astype(np.float64), 0.0, None) + 1.0).reshape(-1, 1),
+                    nan=0.0,
+                )
+                return Success((sids, np.hstack([g_mat, g_rel, t_vec])))
             case _:
                 return Failure(f"Cohort '{cohort.cohort_id}' missing TMB scores.")
 
     sids = expr_df["sample_id"].to_list()
-    g_mat = np.log2(np.clip(expr_df.select(list(feature_genes)).to_numpy().astype(np.float64), 0.0, None) + 1.0)
-    return Success((sids, np.nan_to_num(g_mat, nan=0.0)))
-
-
-def _scale_train_eval(
-    x_tr: npt.NDArray[np.float64],
-    y_tr: npt.NDArray[np.int32],
-    g_tr: npt.NDArray[np.int32],
-    use_fwl: bool,
-) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64], npt.NDArray[np.float64], Maybe[npt.NDArray[np.float64]]]:
-    """Compute training feature center/scale with optional Frisch-Waugh-Lovell within-cohort demeaning."""
-    uniq_g = np.unique(g_tr)
-    if not use_fwl or len(uniq_g) < 2:
-        mu = np.mean(x_tr, axis=0)
-        sd = np.maximum(np.std(x_tr, axis=0), 1e-6)
-        return (x_tr - mu) / sd, mu, sd, Nothing
-
-    x_c = np.empty_like(x_tr)
-    w_c = np.ones(len(y_tr), dtype=np.float64)
-    for gid in uniq_g:
-        m = g_tr == gid
-        x_c[m] = x_tr[m] - np.mean(x_tr[m], axis=0, keepdims=True)
-        yg = y_tr[m]
-        n1 = max(int(np.sum(yg == 1)), 1)
-        n0 = max(int(np.sum(yg == 0)), 1)
-        w_c[m] = np.where(yg == 1, 0.5 * len(yg) / n1, 0.5 * len(yg) / n0)
-    sd_w = np.maximum(np.std(x_c, axis=0), 1e-6)
-    mu_grand = np.mean(x_tr, axis=0)
-    return x_c / sd_w, mu_grand, sd_w, Some(w_c)
-
-
-def _fit_logistic_with_optional_weights(
-    x_std: npt.NDArray[np.float64],
-    y: npt.NDArray[np.int32],
-    c_val: float,
-    weights_maybe: Maybe[npt.NDArray[np.float64]],
-    seed: int,
-) -> LogisticRegression:
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        match weights_maybe:
-            case Some(w_arr):
-                clf = LogisticRegression(C=c_val, solver="lbfgs", max_iter=400, random_state=seed)
-                clf.fit(x_std, y, sample_weight=w_arr)
-                return clf
-            case _:
-                clf = LogisticRegression(
-                    C=c_val, class_weight="balanced", solver="lbfgs", max_iter=400, random_state=seed
-                )
-                clf.fit(x_std, y)
-                return clf
+    g_mat = np.nan_to_num(
+        np.log2(np.clip(expr_df.select(list(feature_genes)).to_numpy().astype(np.float64), 0.0, None) + 1.0),
+        nan=0.0,
+    )
+    g_rel = g_mat - np.mean(g_mat, axis=1, keepdims=True)
+    return Success((sids, np.hstack([g_mat, g_rel])))
 
 
 def make_supervised_gene_panel_classifier(
@@ -154,7 +132,7 @@ def make_supervised_gene_panel_classifier(
     genes: Sequence[str],
     category: PredictorCategory = PredictorCategory.SIGNATURE,
     include_tmb: bool = False,
-    c_grid: tuple[float, ...] = (0.01, 0.05, 0.25, 1.0),
+    c_grid: tuple[float, ...] = SHARED_SUPERVISED_C_GRID,
     seed: int = 42,
 ) -> ClassifierSpec[FittedSupervisedPanelModel]:
     """Create a strict train->test L2-regularized LogisticRegression classifier over a gene panel."""
@@ -212,20 +190,21 @@ def make_supervised_gene_panel_classifier(
             return Failure(f"Insufficient binary class counts ({n_pos}+ / {n_neg}-) for '{predictor_name}'.")
 
         uniq_groups = np.unique(g_tr)
-        multi_cohort_loco = len(train_cohorts) >= 2 and len(uniq_groups) >= 2
-        fwl_opts = (False, True) if len(uniq_groups) >= 2 else (False,)
-        best_c = c_grid[0]
-        best_fwl = False
+        is_multi_cohort = len(train_cohorts) >= 2 and len(uniq_groups) >= 2
+        weight_opts = (False, True) if len(uniq_groups) >= 2 else (False,)
+        best_c = 0.025
+        best_cbw = len(uniq_groups) >= 2
         best_oof: Maybe[npt.NDArray[np.float64]] = Nothing
 
         if len(y_tr) >= 12 and n_pos >= 3 and n_neg >= 3:
             oof_map: dict[tuple[bool, float], npt.NDArray[np.float64]] = {
-                (fwl, cv): np.zeros(len(y_tr), dtype=np.float64)
-                for fwl in fwl_opts
+                (cbw, cv): np.zeros(len(y_tr), dtype=np.float64)
+                for cbw in weight_opts
                 for cv in c_grid
             }
+            oof_covered = np.zeros(len(y_tr), dtype=bool)
             splits: list[tuple[npt.NDArray[np.intp], npt.NDArray[np.intp]]] = []
-            if multi_cohort_loco:
+            if is_multi_cohort:
                 gkf = GroupKFold(n_splits=min(len(uniq_groups), 8))
                 splits = list(gkf.split(x_tr, y_tr, g_tr))
             else:
@@ -235,53 +214,60 @@ def make_supervised_gene_panel_classifier(
             for itr, iva in splits:
                 if len(np.unique(y_tr[itr])) < 2:
                     continue
-                for fwl in fwl_opts:
-                    xi_std, mu_i, sd_i, wi_m = _scale_train_eval(x_tr[itr], y_tr[itr], g_tr[itr], fwl)
+                oof_covered[iva] = True
+                for cbw in weight_opts:
+                    xi_std, mu_i, sd_i, wi_m = prepare_symmetric_scaler_and_weights(
+                        x_tr[itr], y_tr[itr], g_tr[itr], cbw
+                    )
                     xva_std = (x_tr[iva] - mu_i) / sd_i
                     for cv in c_grid:
-                        clf_i = _fit_logistic_with_optional_weights(xi_std, y_tr[itr], cv, wi_m, seed)
+                        clf_i = fit_l2_logistic_model(xi_std, y_tr[itr], cv, wi_m, seed)
                         ltr = clf_i.decision_function(xi_std)
                         lva = clf_i.decision_function(xva_std)
-                        oof_map[(fwl, cv)][iva] = (lva - float(np.mean(ltr))) / max(float(np.std(ltr)), 1e-6)
+                        oof_map[(cbw, cv)][iva] = (lva - float(np.mean(ltr))) / max(float(np.std(ltr)), 1e-6)
 
-            best_auc = -1.0
-            for fwl in fwl_opts:
-                for cv in c_grid:
-                    cand = oof_map[(fwl, cv)]
-                    if multi_cohort_loco:
-                        g_aucs = [
-                            float(roc_auc_score(y_tr[g_tr == gid], cand[g_tr == gid]))
-                            for gid in uniq_groups
-                            if len(np.unique(y_tr[g_tr == gid])) == 2
-                        ]
-                        score_i = float(np.mean(g_aucs)) if g_aucs else 0.5
-                    else:
-                        score_i = float(roc_auc_score(y_tr, cand))
-                    if score_i > best_auc:
-                        best_auc = score_i
-                        best_fwl = fwl
-                        best_c = cv
-                        best_oof = Some(cand)
+            if int(np.sum(oof_covered)) >= 8 and len(np.unique(y_tr[oof_covered])) == 2:
+                best_auc = -1.0
+                for cbw in weight_opts:
+                    for cv in c_grid:
+                        cand = oof_map[(cbw, cv)]
+                        if is_multi_cohort:
+                            g_aucs = [
+                                float(roc_auc_score(y_tr[(g_tr == gid) & oof_covered], cand[(g_tr == gid) & oof_covered]))
+                                for gid in uniq_groups
+                                if len(np.unique(y_tr[(g_tr == gid) & oof_covered])) == 2
+                            ]
+                            score_i = float(np.mean(g_aucs)) if g_aucs else 0.5
+                        else:
+                            score_i = float(roc_auc_score(y_tr[oof_covered], cand[oof_covered]))
+                        if score_i > best_auc:
+                            best_auc = score_i
+                            best_cbw = cbw
+                            best_c = cv
+                            best_oof = Some(cand[oof_covered])
 
-        x_full_std, mu_full, sd_full, w_full_m = _scale_train_eval(x_tr, y_tr, g_tr, best_fwl)
-        clf_final = _fit_logistic_with_optional_weights(x_full_std, y_tr, best_c, w_full_m, seed)
+        x_full_std, mu_full, sd_full, w_full_m = prepare_symmetric_scaler_and_weights(
+            x_tr, y_tr, g_tr, best_cbw
+        )
+        clf_final = fit_l2_logistic_model(x_full_std, y_tr, best_c, w_full_m, seed)
         tr_logits = clf_final.decision_function(x_full_std)
         tr_mu = float(np.mean(tr_logits))
         tr_sd = max(float(np.std(tr_logits)), 1e-6)
         tr_logits_z = (tr_logits - tr_mu) / tr_sd
 
-        cal_source = best_oof.value_or(tr_logits_z)
-        cal_raw = fit_calibration_head(y_tr.astype(np.float64).tolist(), cal_source.tolist())
-        # Anchor linear predictor directly to full-train logit mean/sd while keeping OOF threshold_z
-        cal_final = CalibrationParams(
-            mean_train=tr_mu,
-            std_train=tr_sd,
-            logit_intercept=cal_raw.logit_intercept,
-            logit_slope=cal_raw.logit_slope,
-            threshold_z=cal_raw.threshold_z,
-        )
+        match best_oof:
+            case Some(oof_vec) if len(oof_vec) == len(y_tr):
+                cal_source = oof_vec
+            case _:
+                cal_source = tr_logits_z
+        cal_final = fit_calibration_head(y_tr.astype(np.float64).tolist(), cal_source.tolist())
 
-        feat_names = (*dedup_genes, "log10_TMB") if include_tmb else dedup_genes
+        rel_names = tuple(f"{g}_rel" for g in dedup_genes)
+        feat_names = (
+            (*dedup_genes, *rel_names, "log10_TMB")
+            if include_tmb
+            else (*dedup_genes, *rel_names)
+        )
         fitted_model = FittedSupervisedPanelModel(
             feature_names=feat_names,
             include_tmb=include_tmb,
@@ -289,6 +275,8 @@ def make_supervised_gene_panel_classifier(
             scaler_scale=tuple(float(v) for v in sd_full.tolist()),
             coef=tuple(float(v) for v in clf_final.coef_[0].tolist()),
             intercept=float(clf_final.intercept_[0]),
+            logit_train_mean=tr_mu,
+            logit_train_std=tr_sd,
         )
         return Success((fitted_model, cal_final))
 
@@ -297,8 +285,6 @@ def make_supervised_gene_panel_classifier(
         model: FittedSupervisedPanelModel,
         cal: CalibrationParams,
     ) -> Result[PredictionResult, str]:
-        genes_only = model.feature_names[:-1] if model.include_tmb else model.feature_names
-
         def _project_panel(
             pair: tuple[list[str], npt.NDArray[np.float64]],
         ) -> PredictionResult:
@@ -307,16 +293,17 @@ def make_supervised_gene_panel_classifier(
             sd_arr = np.maximum(np.asarray(model.scaler_scale, dtype=np.float64), 1e-6)
             beta = np.asarray(model.coef, dtype=np.float64)
             x_std = (x_te - mu_arr) / sd_arr
-            eta = x_std @ beta + model.intercept
+            te_logits = x_std @ beta + model.intercept
+            te_logits_z = (te_logits - model.logit_train_mean) / max(model.logit_train_std, 1e-6)
             return build_calibrated_prediction_result(
                 predictor_name=predictor_name,
                 category=category,
                 sample_ids=sids,
-                raw_scores=eta.tolist(),
+                raw_scores=te_logits_z.tolist(),
                 calibration=cal,
             )
 
-        return _extract_panel_features(test_cohort, genes_only, model.include_tmb).map(_project_panel)
+        return _extract_panel_features(test_cohort, dedup_genes, model.include_tmb).map(_project_panel)
 
     return ClassifierSpec(
         predictor_name=predictor_name,

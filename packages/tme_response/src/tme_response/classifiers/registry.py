@@ -21,6 +21,17 @@ def build_all_32_classifiers(
     )
 
 
+def build_all_47_classifiers(
+    deconv_resources: DeconvClassifierResources,
+) -> tuple[BiomarkerClassifier, ...]:
+    """Construct all 47 classifiers (31 fixed comparators + 15 supervised panels + `Deconvolution_Inference_Our`)."""
+    return (
+        *build_comparator_classifiers(),
+        *build_supervised_panel_classifiers(),
+        make_consensus_meta42_classifier(deconv_resources),
+    )
+
+
 def collect_required_genes(classifiers: Sequence[BiomarkerClassifier]) -> frozenset[str]:
     """Collect the exact union of gene expression columns needed across a classifier list."""
     acc: set[str] = set()
