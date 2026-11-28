@@ -6,8 +6,9 @@ from typing import Sequence
 import numpy as np
 import numpy.typing as npt
 import polars as pl
+from returns.maybe import Maybe, Nothing, Some
 from returns.result import Failure, Result, Success
-from sklearn.metrics import auc, brier_score_loss, precision_recall_curve, roc_auc_score
+from sklearn.metrics import auc, brier_score_loss, precision_recall_curve, roc_auc_score  # type: ignore[import-untyped]
 
 from ..schemas import CohortBenchmarkResult, PredictionResult
 from ..types import PredictorCategory
@@ -198,15 +199,24 @@ def calculate_pr_auc(y_true: Sequence[float], y_score: Sequence[float]) -> float
         return 0.0
 
 
-def calculate_brier_score(y_true: Sequence[float], y_score: Sequence[float]) -> float:
-    """Calculate Brier score after min-max normalizing scores to [0, 1]."""
-    arr_true = np.asarray(y_true)
-    arr_score = np.asarray(y_score)
-    min_v, max_v = np.min(arr_score), np.max(arr_score)
-    if max_v > min_v:
-        prob_est = (arr_score - min_v) / (max_v - min_v)
-    else:
-        prob_est = np.full_like(arr_score, 0.5)
+def calculate_brier_score(
+    y_true: Sequence[float],
+    y_score: Sequence[float],
+    y_prob: Maybe[Sequence[float]] = Nothing,
+) -> float:
+    """Calculate Brier score from precalibrated out-of-sample probabilities when provided."""
+    arr_true = np.asarray(y_true, dtype=np.float64)
+    match y_prob:
+        case Some(probs):
+            prob_est = np.clip(np.asarray(probs, dtype=np.float64), 0.0, 1.0)
+        case _:
+            arr_score = np.asarray(y_score, dtype=np.float64)
+            min_v, max_v = float(np.min(arr_score)), float(np.max(arr_score))
+            prob_est = (
+                (arr_score - min_v) / (max_v - min_v)
+                if max_v > min_v
+                else np.full_like(arr_score, 0.5)
+            )
     return float(brier_score_loss(arr_true, prob_est))
 
 
@@ -472,6 +482,134 @@ def calculate_classification_bootstrap(
     }
 
 
+def calculate_repeated_discrimination_bootstrap(
+    y_true: Sequence[float],
+    oof_scores_matrix: npt.NDArray[np.float64],
+    n_bootstrap: int = 1000,
+    alpha: float = 0.05,
+    seed: int = 42,
+) -> dict[str, float]:
+    """Exact patient-level cluster bootstrap across R repeated CV score vectors (zero ensemble shift)."""
+    arr_true = np.asarray(y_true, dtype=np.float64)
+    n = len(arr_true)
+    n_resp = int(np.sum(arr_true == 1.0))
+    prevalence = float(n_resp / n) if n > 0 else 0.5
+    n_repeats = int(oof_scores_matrix.shape[0])
+
+    roc_r = [calculate_roc_auc(arr_true.tolist(), oof_scores_matrix[r].tolist()) for r in range(n_repeats)]
+    pr_r = [calculate_pr_auc(arr_true.tolist(), oof_scores_matrix[r].tolist()) for r in range(n_repeats)]
+    point_roc = float(np.mean(roc_r))
+    point_pr = float(np.mean(pr_r))
+    delta_pr = point_pr - prevalence
+
+    if n_bootstrap <= 0 or n == 0 or len(np.unique(arr_true)) < 2:
+        return {
+            "roc_auc": point_roc,
+            "roc_auc_ci_lower": point_roc,
+            "roc_auc_ci_upper": point_roc,
+            "p_value_vs_half": 1.0,
+            "pr_auc": point_pr,
+            "pr_auc_ci_lower": point_pr,
+            "pr_auc_ci_upper": point_pr,
+            "p_value_prauc": 1.0,
+            "baseline_prevalence": prevalence,
+            "delta_pr_auc": delta_pr,
+        }
+
+    repeat_Indexing: list[tuple[npt.NDArray[np.intp], npt.NDArray[np.float64], npt.NDArray[np.intp], int]] = []
+    for r in range(n_repeats):
+        s_r = np.asarray(oof_scores_matrix[r], dtype=np.float64)
+        order_r = np.argsort(-s_r, kind="mergesort")
+        s_sorted = s_r[order_r]
+        y_sorted = (arr_true[order_r] == 1.0).astype(np.float64)
+        is_new = np.empty(n, dtype=bool)
+        is_new[0] = True
+        if n > 1:
+            is_new[1:] = s_sorted[1:] != s_sorted[:-1]
+        bucket_id = np.cumsum(is_new) - 1
+        m_buckets = int(bucket_id[-1]) + 1
+        repeat_Indexing.append((order_r, y_sorted, bucket_id, m_buckets))
+
+    rng = np.random.default_rng(seed)
+    boot_roc: list[float] = []
+    boot_pr: list[float] = []
+
+    for _ in range(n_bootstrap):
+        idx = rng.choice(n, size=n, replace=True)
+        w_raw = np.bincount(idx, minlength=n).astype(np.float64)
+        n_pos_check = float(np.sum(w_raw * (arr_true == 1.0)))
+        if n_pos_check == 0.0 or n_pos_check == float(n):
+            continue
+
+        r_sum = 0.0
+        p_sum = 0.0
+        for order_r, y_sorted, bucket_id, m_buckets in repeat_Indexing:
+            w = w_raw[order_r]
+            pos_w = w * y_sorted
+            n_pos_b = float(pos_w.sum())
+            n_neg_b = float(n) - n_pos_b
+
+            if m_buckets == n:
+                b_pos = pos_w
+                b_tot = w
+            else:
+                b_pos = np.asarray(np.bincount(bucket_id, weights=pos_w, minlength=m_buckets), dtype=np.float64)
+                b_tot = np.asarray(np.bincount(bucket_id, weights=w, minlength=m_buckets), dtype=np.float64)
+
+            active = b_tot > 0.0
+            b_pos_a = b_pos[active]
+            b_tot_a = b_tot[active]
+            b_neg_a = b_tot_a - b_pos_a
+
+            cum_neg_before = np.cumsum(b_neg_a) - b_neg_a
+            u_stat = float(np.sum(b_pos_a * (n_neg_b - cum_neg_before - 0.5 * b_neg_a)))
+            r_sum += u_stat / (n_pos_b * n_neg_b)
+
+            tps = np.cumsum(b_pos_a)
+            tot_pred = np.cumsum(b_tot_a)
+            last_ind = int(np.searchsorted(tps, tps[-1]))
+            tps_sl = tps[: last_ind + 1]
+            tot_sl = tot_pred[: last_ind + 1]
+            prec = np.concatenate([np.array([1.0]), tps_sl / tot_sl])
+            rec = np.concatenate([np.array([0.0]), tps_sl / n_pos_b])
+            p_sum += float(np.trapezoid(prec, rec))
+
+        boot_roc.append(r_sum / float(n_repeats))
+        boot_pr.append(p_sum / float(n_repeats))
+
+    if not boot_roc or not boot_pr:
+        return calculate_repeated_discrimination_bootstrap(y_true, oof_scores_matrix, n_bootstrap=0)
+
+    boot_roc_arr = np.asarray(boot_roc, dtype=np.float64)
+    boot_pr_arr = np.asarray(boot_pr, dtype=np.float64)
+
+    ci_lower_roc = float(np.percentile(boot_roc_arr, 100.0 * (alpha / 2.0)))
+    ci_upper_roc = float(np.percentile(boot_roc_arr, 100.0 * (1.0 - alpha / 2.0)))
+    ci_lower_pr = float(np.percentile(boot_pr_arr, 100.0 * (alpha / 2.0)))
+    ci_upper_pr = float(np.percentile(boot_pr_arr, 100.0 * (1.0 - alpha / 2.0)))
+
+    p_le_roc = float(np.mean(boot_roc_arr <= 0.5))
+    p_ge_roc = float(np.mean(boot_roc_arr >= 0.5))
+    p_val_roc = float(min(1.0, 2.0 * min(p_le_roc, p_ge_roc)))
+
+    p_le_pr = float(np.mean(boot_pr_arr <= prevalence))
+    p_ge_pr = float(np.mean(boot_pr_arr >= prevalence))
+    p_val_pr = float(min(1.0, 2.0 * min(p_le_pr, p_ge_pr)))
+
+    return {
+        "roc_auc": point_roc,
+        "roc_auc_ci_lower": ci_lower_roc,
+        "roc_auc_ci_upper": ci_upper_roc,
+        "p_value_vs_half": p_val_roc,
+        "pr_auc": point_pr,
+        "pr_auc_ci_lower": ci_lower_pr,
+        "pr_auc_ci_upper": ci_upper_pr,
+        "p_value_prauc": p_val_pr,
+        "baseline_prevalence": prevalence,
+        "delta_pr_auc": delta_pr,
+    }
+
+
 def evaluate_repeated_cv_predictions(
     predictor_name: str,
     category: PredictorCategory,
@@ -486,8 +624,9 @@ def evaluate_repeated_cv_predictions(
     eval_protocol: str = "cv",
     n_bootstrap: int = 1000,
     seed: int = 42,
+    oof_probs_matrix: Maybe[npt.NDArray[np.float64]] = Nothing,
 ) -> Result[CohortBenchmarkResult, str]:
-    """Evaluate R x K repeated out-of-fold score and binary-call matrices across all 7 metrics."""
+    """Evaluate R x K repeated out-of-fold score, probability, and binary-call matrices across all 7 metrics."""
     try:
         y_arr = np.asarray(y_true, dtype=np.float64)
         if len(y_arr) == 0 or oof_scores_matrix.shape[1] != len(y_arr):
@@ -496,28 +635,30 @@ def evaluate_repeated_cv_predictions(
         n_total = len(y_arr)
         n_resp = int(np.sum(y_arr == 1.0))
         y_list = y_arr.tolist()
+        n_repeats = int(oof_scores_matrix.shape[0])
 
-        # Exact R-repeat mean for ROC-AUC, PR-AUC, and Brier
-        roc_r = [calculate_roc_auc(y_list, oof_scores_matrix[r].tolist()) for r in range(oof_scores_matrix.shape[0])]
-        pr_r = [calculate_pr_auc(y_list, oof_scores_matrix[r].tolist()) for r in range(oof_scores_matrix.shape[0])]
-        brier_r = [calculate_brier_score(y_list, oof_scores_matrix[r].tolist()) for r in range(oof_scores_matrix.shape[0])]
-
-        pt_roc = float(np.mean(roc_r))
-        pt_pr = float(np.mean(pr_r))
+        match oof_probs_matrix:
+            case Some(probs_mat) if probs_mat.shape == oof_scores_matrix.shape:
+                brier_r = [
+                    calculate_brier_score(
+                        y_list,
+                        oof_scores_matrix[r].tolist(),
+                        y_prob=Some(probs_mat[r].tolist()),
+                    )
+                    for r in range(n_repeats)
+                ]
+            case _:
+                brier_r = [
+                    calculate_brier_score(y_list, oof_scores_matrix[r].tolist())
+                    for r in range(n_repeats)
+                ]
         pt_brier = float(np.mean(brier_r))
 
-        # Patient-level bootstrap on standardized repeat-averaged out-of-fold score
-        z_repeats = np.zeros_like(oof_scores_matrix, dtype=np.float64)
-        for r in range(oof_scores_matrix.shape[0]):
-            sd_r = float(np.std(oof_scores_matrix[r]))
-            mu_r = float(np.mean(oof_scores_matrix[r]))
-            z_repeats[r] = (oof_scores_matrix[r] - mu_r) / (sd_r if sd_r > 1e-8 else 1.0)
-        mean_oof_score = np.mean(z_repeats, axis=0)
-        disc_boot = calculate_discrimination_bootstrap(
-            y_list, mean_oof_score.tolist(), n_bootstrap=n_bootstrap, seed=seed
+        disc_boot = calculate_repeated_discrimination_bootstrap(
+            y_list, oof_scores_matrix, n_bootstrap=n_bootstrap, seed=seed
         )
-        roc_shift = pt_roc - disc_boot["roc_auc"]
-        pr_shift = pt_pr - disc_boot["pr_auc"]
+        pt_roc = disc_boot["roc_auc"]
+        pt_pr = disc_boot["pr_auc"]
         prevalence = disc_boot["baseline_prevalence"]
 
         cls_boot = calculate_classification_bootstrap(
@@ -536,14 +677,14 @@ def evaluate_repeated_cv_predictions(
                 time_stratum=time_stratum,
                 response_stratum=response_stratum,
                 roc_auc=pt_roc,
-                roc_auc_ci_lower=float(np.clip(disc_boot["roc_auc_ci_lower"] + roc_shift, 0.0, 1.0)),
-                roc_auc_ci_upper=float(np.clip(disc_boot["roc_auc_ci_upper"] + roc_shift, 0.0, 1.0)),
+                roc_auc_ci_lower=float(np.clip(disc_boot["roc_auc_ci_lower"], 0.0, 1.0)),
+                roc_auc_ci_upper=float(np.clip(disc_boot["roc_auc_ci_upper"], 0.0, 1.0)),
                 p_value_vs_half=disc_boot["p_value_vs_half"],
                 pr_auc=pt_pr,
-                pr_auc_ci_lower=float(np.clip(disc_boot["pr_auc_ci_lower"] + pr_shift, 0.0, 1.0)),
-                pr_auc_ci_upper=float(np.clip(disc_boot["pr_auc_ci_upper"] + pr_shift, 0.0, 1.0)),
+                pr_auc_ci_lower=float(np.clip(disc_boot["pr_auc_ci_lower"], 0.0, 1.0)),
+                pr_auc_ci_upper=float(np.clip(disc_boot["pr_auc_ci_upper"], 0.0, 1.0)),
                 baseline_prevalence=prevalence,
-                delta_pr_auc=pt_pr - prevalence,
+                delta_pr_auc=disc_boot["delta_pr_auc"],
                 p_value_prauc=disc_boot["p_value_prauc"],
                 accuracy=cls_boot["accuracy"],
                 accuracy_ci_lower=cls_boot["accuracy_ci_lower"],
@@ -604,9 +745,12 @@ def evaluate_prediction(
 
         if "binary_call" in joined.columns:
             y_calls = joined["binary_call"].fill_null(0).cast(pl.Int32).to_numpy()
+        elif "probability" in joined.columns:
+            p_np = np.asarray(joined["probability"].fill_null(0.5).to_list(), dtype=np.float64)
+            y_calls = (p_np >= 0.5).astype(np.int32)
         else:
             s_np = np.asarray(y_score, dtype=np.float64)
-            y_calls = (s_np >= float(np.mean(s_np))).astype(np.int32)
+            y_calls = (s_np >= 0.0).astype(np.int32)
 
         n_resp = int(sum(y_true))
         n_total = len(y_true)
@@ -617,7 +761,12 @@ def evaluate_prediction(
         cls_res = calculate_classification_bootstrap(
             y_true, y_calls, n_bootstrap=n_bootstrap
         )
-        brier = calculate_brier_score(y_true, y_score)
+        prob_maybe: Maybe[Sequence[float]] = (
+            Some(joined["probability"].fill_null(0.5).cast(pl.Float64).to_list())
+            if "probability" in joined.columns
+            else Nothing
+        )
+        brier = calculate_brier_score(y_true, y_score, y_prob=prob_maybe)
 
         return Success(
             CohortBenchmarkResult(

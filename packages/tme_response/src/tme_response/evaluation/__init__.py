@@ -22,6 +22,7 @@ from .metrics import (
     calculate_classification_bootstrap,
     calculate_discrimination_bootstrap,
     calculate_pr_auc,
+    calculate_repeated_discrimination_bootstrap,
     calculate_roc_auc,
     calculate_roc_auc_bootstrap,
     evaluate_prediction,
@@ -31,6 +32,7 @@ from .metrics import (
 from .pooling import (
     MetaAggregationMethod,
     compute_meta_analytic_auc,
+    pool_calibrated_oof_predictions,
     pool_cohort_stratum_data,
     pool_loco_predictions,
     standardize_prediction_scores,
@@ -38,6 +40,7 @@ from .pooling import (
     summarize_cross_cohort_metrics,
 )
 from .predictability import (
+    CANONICAL_UNIVERSAL_RNA_PREDICTORS,
     UNIVERSAL_RNA_PREDICTORS,
     compute_cohort_predictability,
 )
@@ -46,12 +49,14 @@ from .survival import (
     CoxHazardResult,
     calculate_c_index_bootstrap,
     compute_c_index_raw,
+    evaluate_oof_survival_and_dca,
     fit_univariable_cox,
 )
 
 __all__ = [
     "BenchmarkConfig",
     "BenchmarkSuiteOutput",
+    "CANONICAL_UNIVERSAL_RNA_PREDICTORS",
     "CIndexResult",
     "CombinedPoolSpec",
     "CoxHazardResult",
@@ -69,16 +74,19 @@ __all__ = [
     "calculate_decision_curve",
     "calculate_discrimination_bootstrap",
     "calculate_pr_auc",
+    "calculate_repeated_discrimination_bootstrap",
     "calculate_roc_auc",
     "calculate_roc_auc_bootstrap",
     "calibrate_probabilities",
     "compute_c_index_raw",
     "compute_cohort_predictability",
     "compute_meta_analytic_auc",
+    "evaluate_oof_survival_and_dca",
     "evaluate_prediction",
     "evaluate_repeated_cv_predictions",
     "fit_binary_threshold",
     "fit_univariable_cox",
+    "pool_calibrated_oof_predictions",
     "pool_cohort_stratum_data",
     "pool_loco_predictions",
     "run_benchmark",

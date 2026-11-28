@@ -124,13 +124,116 @@ def pool_cohort_stratum_data(
     return Success((pooled_clinical, tuple(pooled_predictions)))
 
 
+def pool_calibrated_oof_predictions(
+    cohort_strata: Sequence[tuple[str, pl.DataFrame, Sequence[PredictionResult]]],
+    group_id: str,
+    use_raw_score: bool = False,
+) -> Result[tuple[pl.DataFrame, tuple[PredictionResult, ...]], str]:
+    """Pool training-calibrated held-out predictions directly without any test-cohort restandardization.
+
+    Each held-out cohort's `score`, `probability`, and `binary_call` are already calibrated strictly
+    on its disjoint training cohorts (`0.0` within-test-cohort and cross-test-cohort peer coupling).
+    When `use_raw_score=True`, substitutes unstandardized `raw_score` into `score` for raw pooling comparison.
+    """
+    if len(cohort_strata) < 2:
+        return Failure(f"Need at least 2 cohorts for calibrated OOF pooling in '{group_id}'.")
+
+    pooled_clin_dfs: list[pl.DataFrame] = []
+    pred_collector: dict[str, tuple[PredictorCategory, list[pl.DataFrame]]] = {}
+    non_empty_cohorts = 0
+
+    kept_clin_candidates = (
+        "sample_id",
+        "patient_id",
+        "response_binary",
+        "response_recist",
+        "biopsy_timepoint",
+        "os_months",
+        "os_event",
+        "pfs_months",
+        "pfs_event",
+    )
+
+    for cohort_id, clin_df, preds in cohort_strata:
+        if clin_df.is_empty():
+            continue
+        non_empty_cohorts += 1
+        valid_ids = clin_df["sample_id"].to_list()
+        clin_cols = [c for c in kept_clin_candidates if c in clin_df.columns]
+        sub_clin = clin_df.select(clin_cols).with_columns([
+            pl.col(c).cast(pl.String)
+            for c, dt in zip(clin_cols, [clin_df.schema[col] for col in clin_cols])
+            if dt in (pl.Categorical, pl.Object)
+        ])
+        prefixed_clin = sub_clin.with_columns([
+            pl.concat_str([pl.lit(f"{cohort_id}::"), pl.col("sample_id")]).alias("sample_id"),
+            pl.lit(cohort_id).alias("_source_cohort"),
+        ])
+        pooled_clin_dfs.append(prefixed_clin)
+
+        for p in preds:
+            avail_p_cols = [
+                c
+                for c in ("sample_id", "raw_score", "score", "probability", "binary_call")
+                if c in p.predictions.columns
+            ]
+            sub_df = p.predictions.select(avail_p_cols).filter(pl.col("sample_id").is_in(valid_ids))
+            if sub_df.is_empty():
+                continue
+
+            active_score_expr = (
+                pl.col("raw_score").cast(pl.Float64).alias("score")
+                if use_raw_score and "raw_score" in sub_df.columns
+                else pl.col("score").cast(pl.Float64).alias("score")
+            )
+            prefixed_p = sub_df.with_columns([
+                pl.concat_str([pl.lit(f"{cohort_id}::"), pl.col("sample_id")]).alias("sample_id"),
+                active_score_expr,
+            ])
+            if p.predictor_name not in pred_collector:
+                pred_collector[p.predictor_name] = (p.category, [])
+            pred_collector[p.predictor_name][1].append(prefixed_p)
+
+    if non_empty_cohorts < 2:
+        return Failure(f"Fewer than 2 non-empty cohorts for calibrated OOF pooling in '{group_id}'.")
+
+    pooled_clinical = pl.concat(pooled_clin_dfs, how="diagonal_relaxed")
+    pooled_predictions: list[PredictionResult] = []
+    for pred_name, (cat, df_list) in pred_collector.items():
+        if len(df_list) >= 2:
+            pooled_predictions.append(
+                PredictionResult(
+                    predictor_name=pred_name,
+                    category=cat,
+                    predictions=pl.concat(df_list, how="diagonal_relaxed"),
+                )
+            )
+
+    return Success((pooled_clinical, tuple(pooled_predictions)))
+
+
 def pool_loco_predictions(
     cohort_strata: Sequence[tuple[str, pl.DataFrame, Sequence[PredictionResult]]],
     group_id: str,
 ) -> Result[tuple[pl.DataFrame, tuple[PredictionResult, ...]], str]:
-    """Pool LOCO held-out predictions using strictly training-cohort (leave-one-cohort-out) standardization."""
+    """Pool LOCO held-out predictions using strictly training-cohort standardization.
+
+    When predictions already carry training-fitted `raw_score` and `probability` columns from
+    `BiomarkerClassifier`, concatenates them directly via `pool_calibrated_oof_predictions`
+    with zero cross-test-cohort coupling. Falls back to leave-one-cohort-out standardization
+    only for uncalibrated score-only tables.
+    """
     if len(cohort_strata) < 2:
         return Failure(f"Need at least 2 cohorts for LOCO pooling in '{group_id}'.")
+
+    all_calibrated = all(
+        ("raw_score" in p.predictions.columns and "probability" in p.predictions.columns)
+        for _, clin_df, preds in cohort_strata
+        if not clin_df.is_empty()
+        for p in preds
+    ) and any(len(preds) > 0 for _, clin_df, preds in cohort_strata if not clin_df.is_empty())
+    if all_calibrated:
+        return pool_calibrated_oof_predictions(cohort_strata, group_id=group_id, use_raw_score=False)
 
     pooled_clin_dfs: list[pl.DataFrame] = []
     cohort_pred_map: dict[str, dict[str, tuple[PredictorCategory, pl.DataFrame]]] = {}
@@ -152,7 +255,11 @@ def pool_loco_predictions(
         )
         cohort_pred_map[cohort_id] = {}
         for p in preds:
-            keep_cols = [c for c in ["sample_id", "score", "binary_call"] if c in p.predictions.columns]
+            keep_cols = [
+                c
+                for c in ["sample_id", "raw_score", "score", "probability", "binary_call"]
+                if c in p.predictions.columns
+            ]
             sub_df = p.predictions.select(keep_cols).filter(
                 pl.col("sample_id").is_in(valid_ids)
             )
@@ -188,6 +295,8 @@ def pool_loco_predictions(
                 "sample_id": [f"{held_out_cid}::{sid}" for sid in te_df["sample_id"].to_list()],
                 "score": te_z.tolist(),
             }
+            if "probability" in te_df.columns:
+                piece_dict["probability"] = te_df["probability"].fill_null(0.5).cast(pl.Float64).to_list()
             if "binary_call" in te_df.columns:
                 piece_dict["binary_call"] = te_df["binary_call"].fill_null(0).cast(pl.Int32).to_list()
             standardized_pieces.append(pl.DataFrame(piece_dict))
@@ -195,7 +304,7 @@ def pool_loco_predictions(
             PredictionResult(
                 predictor_name=pred_name,
                 category=cat,
-                predictions=pl.concat(standardized_pieces, how="vertical"),
+                predictions=pl.concat(standardized_pieces, how="diagonal_relaxed"),
             )
         )
 

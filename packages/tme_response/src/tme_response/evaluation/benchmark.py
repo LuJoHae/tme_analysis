@@ -15,7 +15,7 @@ import polars as pl
 from pydantic import BaseModel, ConfigDict
 from returns.maybe import Maybe, Nothing, Some
 from returns.result import Failure, Result, Success
-from sklearn.model_selection import RepeatedStratifiedKFold
+from sklearn.model_selection import RepeatedStratifiedKFold, StratifiedGroupKFold  # type: ignore[import-untyped]
 
 from ..classifiers.protocol import (
     BiomarkerClassifier,
@@ -30,13 +30,19 @@ from ..data.filters import (
     concat_cohorts_with_prefix,
     slice_cohorts_by_strata,
 )
-from ..schemas import CohortBenchmarkResult, MultiOmicCohort, PredictionResult, slice_cohort_to_samples
+from ..schemas import (
+    CohortBenchmarkResult,
+    MultiOmicCohort,
+    PredictionResult,
+    extract_canonical_patient_keys,
+    extract_sample_to_patient_map,
+    slice_cohort_to_samples,
+)
 from ..types import EvaluationMode
 from ..visualization.display_labels import with_display_labels
 from .metrics import evaluate_prediction, evaluate_repeated_cv_predictions
 from .pooling import (
-    pool_cohort_stratum_data,
-    pool_loco_predictions,
+    pool_calibrated_oof_predictions,
     summarize_cross_cohort_metrics,
 )
 from .predictability import compute_cohort_predictability
@@ -93,6 +99,7 @@ class BenchmarkConfig(BaseModel):
     seed: int = 42
     enable_combined_pools: bool = True
     combined_pools: tuple[CombinedPoolSpec, ...] = DEFAULT_IATLAS_COMBINED_POOLS
+    common_sample_intersection: bool = False
 
 
 class StratumBenchmarkOutput(BaseModel):
@@ -131,16 +138,18 @@ def assert_disjoint_train_test(
     train_cohorts: Sequence[MultiOmicCohort],
     test_cohort: MultiOmicCohort,
 ) -> Result[bool, str]:
-    """Fail immediately if `train_cohorts` is empty, `test_cohort` is empty, or any sample overlaps."""
+    """Fail immediately if `train_cohorts` is empty, `test_cohort` is empty, or any sample/patient overlaps."""
     if not train_cohorts:
         return Failure("Training cohort sequence cannot be empty (in-sample / fit-free fallback is banned).")
     if not test_cohort.sample_ids:
         return Failure(f"Test cohort '{test_cohort.cohort_id}' contains zero samples.")
 
     train_keys: set[str] = set()
+    train_patient_keys: set[str] = set()
     train_raw_sids: set[str] = set()
     for tc in train_cohorts:
         train_keys.update(_canonical_sample_keys(tc))
+        train_patient_keys.update(extract_canonical_patient_keys(tc))
         train_raw_sids.update(tc.sample_ids)
 
     test_keys = _canonical_sample_keys(test_cohort)
@@ -151,7 +160,15 @@ def assert_disjoint_train_test(
             f"Train/test sample leakage detected ({len(overlap_canonical)} overlapping samples): {sample_preview}"
         )
 
-    # Also guard against synthetic tests reusing identicalcohort sample IDs under renamed cohort_id
+    test_patient_keys = set(extract_canonical_patient_keys(test_cohort))
+    overlap_patients = train_patient_keys & test_patient_keys
+    if overlap_patients:
+        patient_preview = sorted(overlap_patients)[:5]
+        return Failure(
+            f"Train/test patient leakage detected ({len(overlap_patients)} overlapping patients): {patient_preview}"
+        )
+
+    # Also guard against synthetic tests reusing identical cohort sample IDs under renamed cohort_id
     overlap_raw = train_raw_sids & set(test_cohort.sample_ids)
     if any(tc.cohort_id == test_cohort.cohort_id for tc in train_cohorts) and overlap_raw:
         return Failure(
@@ -159,6 +176,32 @@ def assert_disjoint_train_test(
         )
 
     return Success(True)
+
+
+def _intersect_cohorts_across_classifiers(
+    cohorts: Sequence[MultiOmicCohort],
+    classifiers: Sequence[BiomarkerClassifier],
+) -> tuple[MultiOmicCohort, ...]:
+    """Restrict each cohort to the exact sample intersection covered by all `classifiers`."""
+    intersected: list[MultiOmicCohort] = []
+    for cohort in cohorts:
+        common_set: set[str] | None = None
+        all_ok = True
+        for clf in classifiers:
+            match filter_cohort_to_modality_coverage(
+                cohort, clf.required_modality, clf.deconv_sample_map
+            ):
+                case Failure(_):
+                    all_ok = False
+                    break
+                case Success(cov):
+                    s_set = set(cov.sample_ids)
+                    common_set = s_set if common_set is None else (common_set & s_set)
+        if all_ok and common_set:
+            ordered = [sid for sid in cohort.sample_ids if sid in common_set]
+            if len(ordered) >= 2:
+                intersected.append(slice_cohort_to_samples(cohort, ordered))
+    return tuple(intersected)
 
 
 def _results_to_dataframe(results: Sequence[CohortBenchmarkResult]) -> pl.DataFrame:
@@ -173,10 +216,14 @@ def _evaluate_pooled_predictions(
     response_stratum: str,
     n_bootstrap: int,
     eval_protocol: str,
-    include_loco_standardized: bool,
 ) -> list[CohortBenchmarkResult]:
-    """Pool held-out cohort predictions into `*-Combined` pools and evaluate all 7 metrics."""
+    """Pool held-out cohort predictions into `*-Combined` pools using strictly training-calibrated scales."""
     pooled_results: list[CohortBenchmarkResult] = []
+    primary_strategy = (
+        "loco_standardized"
+        if eval_protocol == EvaluationMode.LOCO.value
+        else "holdout_standardized"
+    )
     for pool_spec in combined_pools:
         strata_tuples: list[tuple[str, pl.DataFrame, Sequence[PredictionResult]]] = [
             (cid, cohort_map[cid].clinical_annotations, oof_preds_by_cohort[cid])
@@ -186,34 +233,11 @@ def _evaluate_pooled_predictions(
         if len(strata_tuples) < 2:
             continue
 
-        if include_loco_standardized:
-            match pool_loco_predictions(strata_tuples, group_id=pool_spec.pool_id):
-                case Success((loco_clin, loco_preds)):
-                    for p in loco_preds:
-                        match evaluate_prediction(
-                            prediction=p,
-                            clinical_df=loco_clin,
-                            cohort_id=pool_spec.pool_id,
-                            cancer_type=pool_spec.cancer_type,
-                            time_stratum=time_stratum,
-                            response_stratum=response_stratum,
-                            pooling_strategy="loco_standardized",
-                            n_bootstrap=n_bootstrap,
-                            eval_protocol=eval_protocol,
-                        ):
-                            case Success(res):
-                                pooled_results.append(res)
-                            case Failure(_):
-                                continue
-                case Failure(_):
-                    pass
-
-        for strategy in ("standardized", "raw"):
-            match pool_cohort_stratum_data(
+        for strategy_label, use_raw in ((primary_strategy, False), ("raw", True)):
+            match pool_calibrated_oof_predictions(
                 strata_tuples,
                 group_id=pool_spec.pool_id,
-                cancer_type=pool_spec.cancer_type,
-                standardize=(strategy == "standardized"),
+                use_raw_score=use_raw,
             ):
                 case Success((p_clin, p_preds)):
                     for p in p_preds:
@@ -224,7 +248,7 @@ def _evaluate_pooled_predictions(
                             cancer_type=pool_spec.cancer_type,
                             time_stratum=time_stratum,
                             response_stratum=response_stratum,
-                            pooling_strategy=strategy,
+                            pooling_strategy=strategy_label,
                             n_bootstrap=n_bootstrap,
                             eval_protocol=eval_protocol,
                         ):
@@ -246,22 +270,27 @@ def _run_loco_stratum(
     response_stratum: str,
 ) -> Result[StratumBenchmarkOutput, str]:
     """Execute strict K-trial Leave-One-Cohort-Out (`LOCO`) evaluation across all `classifiers`."""
-    if len(cohorts) < 2:
+    active_cohorts: Sequence[MultiOmicCohort] = (
+        _intersect_cohorts_across_classifiers(cohorts, classifiers)
+        if config.common_sample_intersection
+        else cohorts
+    )
+    if len(active_cohorts) < 2:
         return Failure(
-            f"EvaluationMode.LOCO requires at least 2 cohorts so train != test; got {len(cohorts)}."
+            f"EvaluationMode.LOCO requires at least 2 cohorts so train != test; got {len(active_cohorts)}."
         )
     if not classifiers:
         return Failure("Classifier list cannot be empty.")
 
-    cohort_map = {c.cohort_id: c for c in cohorts}
-    if len(cohort_map) != len(cohorts):
+    cohort_map = {c.cohort_id: c for c in active_cohorts}
+    if len(cohort_map) != len(active_cohorts):
         return Failure("Duplicate cohort_id entries passed to LOCO benchmark.")
 
     bench_results: list[CohortBenchmarkResult] = []
     oof_preds: dict[str, tuple[PredictionResult, ...]] = {}
 
-    for held_out in cohorts:
-        train_cohorts = tuple(c for c in cohorts if c.cohort_id != held_out.cohort_id)
+    for held_out in active_cohorts:
+        train_cohorts = tuple(c for c in active_cohorts if c.cohort_id != held_out.cohort_id)
         match assert_disjoint_train_test(train_cohorts, held_out):
             case Failure(err):
                 return Failure(err)
@@ -324,7 +353,6 @@ def _run_loco_stratum(
                 response_stratum=response_stratum,
                 n_bootstrap=config.n_bootstrap,
                 eval_protocol=EvaluationMode.LOCO.value,
-                include_loco_standardized=True,
             )
         )
 
@@ -335,6 +363,79 @@ def _run_loco_stratum(
     )
 
 
+def _build_repeated_cv_splits(
+    cov_cohort: MultiOmicCohort,
+    clin_aligned: pl.DataFrame,
+    sids_ordered: Sequence[str],
+    y_all: npt.NDArray[np.float64],
+    config: BenchmarkConfig,
+) -> tuple[int, list[tuple[int, list[str], list[str]]]]:
+    """Build deterministic (rep_i, tr_sids, va_sids) folds, grouping by patient when multi-biopsy samples exist."""
+    n_tot = len(sids_ordered)
+    pat_map = extract_sample_to_patient_map(cov_cohort)
+    patient_keys = [pat_map.get(sid, f"{cov_cohort.cohort_id}::{sid}") for sid in sids_ordered]
+    has_repeated_patients = len(set(patient_keys)) < n_tot
+
+    if has_repeated_patients:
+        pat_to_y: dict[str, int] = {}
+        for pkey, yv in zip(patient_keys, y_all.tolist()):
+            pat_to_y.setdefault(pkey, int(round(yv)))
+        n_pos_pat = sum(1 for v in pat_to_y.values() if v == 1)
+        n_neg_pat = len(pat_to_y) - n_pos_pat
+        k_eff = min(config.cv_folds, n_pos_pat, n_neg_pat)
+        if k_eff < 2:
+            return (0, [])
+        y_int = (y_all == 1.0).astype(np.int32)
+        grp_arr = np.asarray(patient_keys, dtype=np.str_)
+        splits_out: list[tuple[int, list[str], list[str]]] = []
+        for rep_i in range(config.cv_repeats):
+            sgkf = StratifiedGroupKFold(
+                n_splits=k_eff,
+                shuffle=True,
+                random_state=config.seed + rep_i,
+            )
+            for tr_idx, va_idx in sgkf.split(np.zeros(n_tot), y_int, groups=grp_arr):
+                if len(va_idx) == 0 or len(tr_idx) == 0:
+                    continue
+                splits_out.append((
+                    rep_i,
+                    [sids_ordered[int(i)] for i in tr_idx],
+                    [sids_ordered[int(i)] for i in va_idx],
+                ))
+        return (k_eff, splits_out)
+
+    n_pos = int(np.sum(y_all == 1.0))
+    n_neg = n_tot - n_pos
+    k_eff = min(config.cv_folds, n_pos, n_neg)
+    if k_eff < 2:
+        return (0, [])
+
+    if "_source_cohort" in clin_aligned.columns:
+        joint_lbls = [
+            f"{sc}__{int(round(yv))}"
+            for sc, yv in zip(clin_aligned["_source_cohort"].to_list(), y_all.tolist())
+        ]
+        _, counts = np.unique(joint_lbls, return_counts=True)
+        strat_target: npt.NDArray[np.str_] | npt.NDArray[np.int32] = (
+            np.asarray(joint_lbls) if int(np.min(counts)) >= k_eff else (y_all == 1.0).astype(np.int32)
+        )
+    else:
+        strat_target = (y_all == 1.0).astype(np.int32)
+
+    rskf = RepeatedStratifiedKFold(
+        n_splits=k_eff, n_repeats=config.cv_repeats, random_state=config.seed
+    )
+    splits_std: list[tuple[int, list[str], list[str]]] = []
+    for split_i, (tr_idx, va_idx) in enumerate(rskf.split(np.zeros(n_tot), strat_target)):
+        rep_i = split_i // k_eff
+        splits_std.append((
+            rep_i,
+            [sids_ordered[int(i)] for i in tr_idx],
+            [sids_ordered[int(i)] for i in va_idx],
+        ))
+    return (k_eff, splits_std)
+
+
 def _evaluate_single_target_repeated_cv(
     target_cohort: MultiOmicCohort,
     classifiers: Sequence[BiomarkerClassifier],
@@ -343,12 +444,21 @@ def _evaluate_single_target_repeated_cv(
     response_stratum: str,
     pooling_strategy: str,
 ) -> Result[list[CohortBenchmarkResult], str]:
-    """Run strict R x K Repeated Stratified K-Fold CV across all `classifiers` on one cohort or pool."""
+    """Run strict R x K Repeated Stratified (Group) K-Fold CV across all `classifiers` on one cohort or pool."""
     records: list[CohortBenchmarkResult] = []
+    split_cache: dict[tuple[str, ...], tuple[int, list[tuple[int, list[str], list[str]]]]] = {}
+
+    if config.common_sample_intersection:
+        intersected = _intersect_cohorts_across_classifiers((target_cohort,), classifiers)
+        if not intersected:
+            return Success([])
+        base_target = intersected[0]
+    else:
+        base_target = target_cohort
 
     for clf in classifiers:
         match filter_cohort_to_modality_coverage(
-            target_cohort, clf.required_modality, clf.deconv_sample_map
+            base_target, clf.required_modality, clf.deconv_sample_map
         ):
             case Failure(_):
                 continue
@@ -379,36 +489,23 @@ def _evaluate_single_target_repeated_cv(
         clin_aligned = pl.DataFrame({"sample_id": sids_ordered}).join(clin, on="sample_id", how="inner")
         y_all = clin_aligned["response_binary"].to_numpy().astype(np.float64)
         n_tot = len(sids_ordered)
-        n_pos = int(np.sum(y_all == 1.0))
-        n_neg = n_tot - n_pos
-        k_eff = min(config.cv_folds, n_pos, n_neg)
-        if k_eff < 2:
+
+        cache_key = tuple(sids_ordered)
+        if cache_key not in split_cache:
+            split_cache[cache_key] = _build_repeated_cv_splits(
+                cov_cohort, clin_aligned, sids_ordered, y_all, config
+            )
+        k_eff, fold_splits = split_cache[cache_key]
+        if k_eff < 2 or not fold_splits:
             continue
 
-        if "_source_cohort" in clin_aligned.columns:
-            joint_lbls = [
-                f"{sc}__{int(round(yv))}"
-                for sc, yv in zip(clin_aligned["_source_cohort"].to_list(), y_all.tolist())
-            ]
-            _, counts = np.unique(joint_lbls, return_counts=True)
-            strat_target: npt.NDArray[np.str_] | npt.NDArray[np.int32] = (
-                np.asarray(joint_lbls) if int(np.min(counts)) >= k_eff else (y_all == 1.0).astype(np.int32)
-            )
-        else:
-            strat_target = (y_all == 1.0).astype(np.int32)
-
-        rskf = RepeatedStratifiedKFold(
-            n_splits=k_eff, n_repeats=config.cv_repeats, random_state=config.seed
-        )
         sid_to_idx = {sid: i for i, sid in enumerate(sids_ordered)}
         oof_scores = np.full((config.cv_repeats, n_tot), np.nan, dtype=np.float64)
+        oof_probs = np.full((config.cv_repeats, n_tot), np.nan, dtype=np.float64)
         oof_calls = np.zeros((config.cv_repeats, n_tot), dtype=np.int32)
         oof_valid = np.zeros((config.cv_repeats, n_tot), dtype=bool)
 
-        for split_i, (tr_idx, va_idx) in enumerate(rskf.split(np.zeros(n_tot), strat_target)):
-            rep_i = split_i // k_eff
-            tr_sids = [sids_ordered[int(i)] for i in tr_idx]
-            va_sids = [sids_ordered[int(i)] for i in va_idx]
+        for rep_i, tr_sids, va_sids in fold_splits:
             tr_fold = slice_cohort_to_samples(cov_cohort, tr_sids)
             va_fold = slice_cohort_to_samples(cov_cohort, va_sids)
 
@@ -423,14 +520,21 @@ def _evaluate_single_target_repeated_cv(
                     continue
                 case Success(va_pred):
                     p_df = va_pred.predictions
-                    for sid_v, sc_v, call_v in zip(
+                    probs_col = (
+                        p_df["probability"].fill_null(0.5).cast(pl.Float64).to_list()
+                        if "probability" in p_df.columns
+                        else [0.5 for _ in range(len(p_df))]
+                    )
+                    for sid_v, sc_v, pr_v, call_v in zip(
                         p_df["sample_id"].to_list(),
                         p_df["score"].to_list(),
+                        probs_col,
                         p_df["binary_call"].to_list(),
                     ):
                         if sid_v in sid_to_idx and np.isfinite(sc_v):
                             g_i = sid_to_idx[sid_v]
                             oof_scores[rep_i, g_i] = float(sc_v)
+                            oof_probs[rep_i, g_i] = float(pr_v)
                             oof_calls[rep_i, g_i] = int(call_v)
                             oof_valid[rep_i, g_i] = True
 
@@ -441,6 +545,11 @@ def _evaluate_single_target_repeated_cv(
         if len(np.unique(y_complete)) < 2:
             continue
 
+        probs_complete: Maybe[npt.NDArray[np.float64]] = (
+            Some(oof_probs[:, complete_mask])
+            if bool(np.all(np.isfinite(oof_probs[:, complete_mask])))
+            else Nothing
+        )
         match evaluate_repeated_cv_predictions(
             predictor_name=clf.predictor_name,
             category=clf.category,
@@ -455,6 +564,7 @@ def _evaluate_single_target_repeated_cv(
             eval_protocol="cv",
             n_bootstrap=config.n_bootstrap,
             seed=config.seed,
+            oof_probs_matrix=probs_complete,
         ):
             case Success(cv_res):
                 records.append(cv_res)
@@ -537,8 +647,23 @@ def run_holdout_benchmark(
     if not classifiers:
         return Failure("Classifier list cannot be empty.")
 
-    for tc in test_cohorts:
-        match assert_disjoint_train_test(train_cohorts, tc):
+    active_trains: Sequence[MultiOmicCohort] = (
+        _intersect_cohorts_across_classifiers(train_cohorts, classifiers)
+        if config.common_sample_intersection
+        else train_cohorts
+    )
+    active_tests: Sequence[MultiOmicCohort] = (
+        _intersect_cohorts_across_classifiers(test_cohorts, classifiers)
+        if config.common_sample_intersection
+        else test_cohorts
+    )
+    if not active_trains:
+        return Failure("Holdout benchmark requires at least 1 covered training cohort.")
+    if not active_tests:
+        return Failure("Holdout benchmark requires at least 1 covered held-out test cohort.")
+
+    for tc in active_tests:
+        match assert_disjoint_train_test(active_trains, tc):
             case Failure(err):
                 return Failure(err)
             case Success(_):
@@ -547,7 +672,7 @@ def run_holdout_benchmark(
     fitted_map: dict[str, tuple[BiomarkerClassifier, FittedClassifierArtifact]] = {}
     for clf in classifiers:
         cov_trains: list[MultiOmicCohort] = []
-        for tr_c in train_cohorts:
+        for tr_c in active_trains:
             match filter_cohort_to_modality_coverage(tr_c, clf.required_modality, clf.deconv_sample_map):
                 case Success(c_ok):
                     cov_trains.append(c_ok)
@@ -566,9 +691,9 @@ def run_holdout_benchmark(
 
     bench_results: list[CohortBenchmarkResult] = []
     test_preds_map: dict[str, tuple[PredictionResult, ...]] = {}
-    test_cohort_map = {c.cohort_id: c for c in test_cohorts}
+    test_cohort_map = {c.cohort_id: c for c in active_tests}
 
-    for test_c in test_cohorts:
+    for test_c in active_tests:
         c_preds: list[PredictionResult] = []
         for clf, art in fitted_map.values():
             match filter_cohort_to_modality_coverage(test_c, clf.required_modality, clf.deconv_sample_map):
@@ -598,7 +723,7 @@ def run_holdout_benchmark(
                             continue
         test_preds_map[test_c.cohort_id] = tuple(c_preds)
 
-    if config.enable_combined_pools and len(test_cohorts) >= 2:
+    if config.enable_combined_pools and len(active_tests) >= 2:
         bench_results.extend(
             _evaluate_pooled_predictions(
                 cohort_map=test_cohort_map,
@@ -608,7 +733,6 @@ def run_holdout_benchmark(
                 response_stratum=response_stratum,
                 n_bootstrap=config.n_bootstrap,
                 eval_protocol=EvaluationMode.HOLDOUT.value,
-                include_loco_standardized=True,
             )
         )
 
