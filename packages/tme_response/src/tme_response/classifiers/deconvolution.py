@@ -241,11 +241,11 @@ def deconvolve_rows_instaprism_em(
     )
 
 
-def _fit_deconv_platform_stats(
+def _fit_and_deconvolve_training_cohorts(
     train_cohorts: Sequence[MultiOmicCohort],
     ref: SingleCellReferenceMatrix,
-) -> Result[FittedDeconvPlatformStats, str]:
-    """Fit gene-level log2(TPM + 1) platform baseline strictly across `train_cohorts`."""
+) -> Result[tuple[FittedDeconvPlatformStats, dict[int, tuple[list[str], npt.NDArray[np.float64]]]], str]:
+    """Fit gene-level log2(TPM + 1) platform baseline strictly across `train_cohorts` and deconvolve them in one pass."""
     non_empty = [tc for tc in train_cohorts if not tc.expression_tpm.is_empty()]
     if not non_empty:
         return Failure("No non-empty training expression matrices available for deconvolution.")
@@ -266,21 +266,39 @@ def _fit_deconv_platform_stats(
             f"Too few shared genes ({len(shared_genes)}) between training cohorts and single-cell reference."
         )
 
-    blocks = [
-        np.log2(np.clip(tc.expression_tpm.select(shared_genes).to_numpy().astype(np.float64), 0.0, None) + 1.0)
-        for tc in non_empty
-    ]
-    pooled_log = np.vstack(blocks)
-    mu = np.nanmean(pooled_log, axis=0)
-    sd = np.maximum(np.nanstd(pooled_log, axis=0, ddof=0), 1e-6)
-    return Success(
-        FittedDeconvPlatformStats(
-            shared_genes=tuple(shared_genes),
-            ref_gene_indices=tuple(ref_idx_list),
-            gene_log2_mean=tuple(float(v) for v in np.nan_to_num(mu, nan=0.0).tolist()),
-            gene_log2_std=tuple(float(v) for v in np.nan_to_num(sd, nan=1.0).tolist()),
-        )
+    per_cohort_log: list[tuple[int, list[str], npt.NDArray[np.float64]]] = []
+    for tc in non_empty:
+        sids_tc = tc.expression_tpm["sample_id"].to_list()
+        raw_tc = tc.expression_tpm.select(shared_genes).to_numpy().astype(np.float64)
+        log_tc = np.log2(np.clip(np.nan_to_num(raw_tc, nan=0.0), 0.0, None) + 1.0)
+        per_cohort_log.append((id(tc), sids_tc, log_tc))
+
+    pooled_log = np.vstack([blk for _, _, blk in per_cohort_log])
+    mu = np.nan_to_num(np.nanmean(pooled_log, axis=0), nan=0.0)
+    sd = np.maximum(np.nan_to_num(np.nanstd(pooled_log, axis=0, ddof=0), nan=1.0), 1e-6)
+
+    phi_sub = ref.phi_matrix[:, ref_idx_list]
+    row_sums = np.maximum(np.sum(phi_sub, axis=1, keepdims=True), 1e-12)
+    ref_gene_baseline = np.mean(phi_sub / row_sums, axis=0, keepdims=True)
+
+    z_pooled = (pooled_log - mu[None, :]) / sd[None, :]
+    y_cal_pooled = ref_gene_baseline * np.exp2(0.70 * np.clip(z_pooled, -4.0, 4.0))
+    theta_pooled = deconvolve_rows_instaprism_em(y_cal_pooled, phi_sub, n_iter=ref.deconv_iters)
+
+    deconv_by_obj: dict[int, tuple[list[str], npt.NDArray[np.float64]]] = {}
+    offset = 0
+    for obj_id, sids_tc, _ in per_cohort_log:
+        n_c = len(sids_tc)
+        deconv_by_obj[obj_id] = (sids_tc, theta_pooled[offset : offset + n_c])
+        offset += n_c
+
+    stats = FittedDeconvPlatformStats(
+        shared_genes=tuple(shared_genes),
+        ref_gene_indices=tuple(ref_idx_list),
+        gene_log2_mean=tuple(float(v) for v in mu.tolist()),
+        gene_log2_std=tuple(float(v) for v in sd.tolist()),
     )
+    return Success((stats, deconv_by_obj))
 
 
 def _deconvolve_cohort_with_frozen_stats(
@@ -571,13 +589,15 @@ def make_consensus_meta42_classifier(
             return Failure(f"Cannot fit '{predictor_name}' on empty training cohorts.")
 
         plat_maybe: Maybe[FittedDeconvPlatformStats] = Nothing
+        train_deconv_map: dict[int, tuple[list[str], npt.NDArray[np.float64]]] = {}
         match resources.reference_matrix:
             case Some(ref_mat):
-                match _fit_deconv_platform_stats(train_cohorts, ref_mat):
+                match _fit_and_deconvolve_training_cohorts(train_cohorts, ref_mat):
                     case Failure(err):
                         return Failure(err)
-                    case Success(p_stats):
+                    case Success((p_stats, tr_map)):
                         plat_maybe = Some(p_stats)
+                        train_deconv_map = tr_map
             case _:
                 pass
 
@@ -588,7 +608,18 @@ def make_consensus_meta42_classifier(
         group_map: dict[str, int] = {}
 
         for tc in train_cohorts:
-            match _extract_features(tc, plat_maybe):
+            feat_res = (
+                _fractions_to_pointwise_features(
+                    tc,
+                    train_deconv_map[id(tc)][0],
+                    train_deconv_map[id(tc)][1],
+                    resources,
+                    include_rna_markers,
+                )
+                if id(tc) in train_deconv_map
+                else _extract_features(tc, plat_maybe)
+            )
+            match feat_res:
                 case Failure(_):
                     continue
                 case Success((sids, x_mat, pr_vec)):

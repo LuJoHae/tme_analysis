@@ -201,6 +201,12 @@ def slice_cohort_to_samples(
     """Purely slice all modalities of a MultiOmicCohort to an explicit subset of sample_ids."""
     allowed = set(sample_ids)
     kept_ids = tuple(sid for sid in cohort.sample_ids if sid in allowed)
+    if (
+        kept_ids == cohort.sample_ids
+        and cohort.expression_tpm.height == len(kept_ids)
+        and cohort.clinical_annotations.height == len(kept_ids)
+    ):
+        return cohort
     kept_list = list(kept_ids)
 
     return MultiOmicCohort(

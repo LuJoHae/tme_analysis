@@ -262,6 +262,25 @@ def _evaluate_pooled_predictions(
     return pooled_results
 
 
+def _trim_cohort_genes(cohort: MultiOmicCohort, required_genes: frozenset[str], modality: str) -> MultiOmicCohort:
+    """Return a zero-copy column-subsetted MultiOmicCohort keeping only `required_genes`."""
+    if not required_genes and modality != "tmb":
+        return cohort
+    keep_expr = ["sample_id", *(c for c in cohort.expression_tpm.columns if c in required_genes)]
+    if len(keep_expr) == len(cohort.expression_tpm.columns):
+        return cohort
+    return MultiOmicCohort(
+        cohort_id=cohort.cohort_id,
+        cancer_type=cohort.cancer_type,
+        sample_ids=cohort.sample_ids,
+        expression_tpm=cohort.expression_tpm.select(keep_expr),
+        clinical_annotations=cohort.clinical_annotations,
+        tmb_scores=cohort.tmb_scores,
+        driver_mutations=cohort.driver_mutations,
+        cna_scores=cohort.cna_scores,
+    )
+
+
 def _run_loco_stratum(
     cohorts: Sequence[MultiOmicCohort],
     classifiers: Sequence[BiomarkerClassifier],
@@ -286,6 +305,21 @@ def _run_loco_stratum(
     if len(cohort_map) != len(active_cohorts):
         return Failure("Duplicate cohort_id entries passed to LOCO benchmark.")
 
+    # Pre-cache modality-covered and gene-trimmed cohort slices once per (cohort_id, modality, required_genes)
+    covered_cache: dict[
+        tuple[str, str, frozenset[str], int], Result[MultiOmicCohort, str]
+    ] = {}
+
+    def _get_covered(c: MultiOmicCohort, clf: BiomarkerClassifier) -> Result[MultiOmicCohort, str]:
+        key = (c.cohort_id, clf.required_modality, clf.required_genes, id(clf.deconv_sample_map))
+        if key not in covered_cache:
+            covered_cache[key] = filter_cohort_to_modality_coverage(
+                _trim_cohort_genes(c, clf.required_genes, clf.required_modality),
+                clf.required_modality,
+                clf.deconv_sample_map,
+            )
+        return covered_cache[key]
+
     bench_results: list[CohortBenchmarkResult] = []
     oof_preds: dict[str, tuple[PredictionResult, ...]] = {}
 
@@ -299,9 +333,7 @@ def _run_loco_stratum(
 
         cohort_preds: list[PredictionResult] = []
         for clf in classifiers:
-            match filter_cohort_to_modality_coverage(
-                held_out, clf.required_modality, clf.deconv_sample_map
-            ):
+            match _get_covered(held_out, clf):
                 case Failure(_):
                     continue
                 case Success(covered_test):
@@ -309,9 +341,7 @@ def _run_loco_stratum(
 
             covered_trains: list[MultiOmicCohort] = []
             for tc in train_cohorts:
-                match filter_cohort_to_modality_coverage(
-                    tc, clf.required_modality, clf.deconv_sample_map
-                ):
+                match _get_covered(tc, clf):
                     case Success(cov_tc):
                         covered_trains.append(cov_tc)
                     case Failure(_):
