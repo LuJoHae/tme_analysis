@@ -1,102 +1,95 @@
 #!/usr/bin/env python3
-"""benchmark_survival_and_dca.py: Time-to-Event Survival and Decision Curve Analysis Benchmark.
+"""3e3_benchmark_survival_and_dca.py: Out-of-Sample Survival and Decision Curve Analysis Benchmark.
 
-Evaluates Harrell's C-index (with bootstrap 95% CIs) and Univariable Cox Proportional Hazards
-models (Hazard Ratios per 1-SD increase) for Overall Survival (OS) and Progression-Free Survival (PFS)
-across all cBioPortal iAtlas cohorts and pooled cancer types.
-Computes Decision Curve Analysis (DCA) Net Benefit and Avoidable Interventions across clinical threshold
-probabilities for individual cohorts and pan-cohort averages.
+Executes strict Leave-One-Cohort-Out (`LOCO`) evaluation via `tme_response.run_multi_stratum_benchmark`
+on deduplicated `Pre_Standard` baseline patients, then evaluates:
+1. Harrell's C-index (with bootstrap 95% CIs) and Univariable Cox Proportional Hazards models
+   (cohort-stratified on `*-Combined` pools) for Overall Survival (OS) and Progression-Free Survival (PFS).
+2. Precalibrated Decision Curve Analysis (DCA) using strictly training-fitted out-of-sample probabilities
+   (zero in-sample Platt refitting on test labels).
 Exports tabular summaries (.parquet, .csv) and publication-grade Altair vector SVGs.
 """
 
 from __future__ import annotations
 
 import argparse
+import os
+import sys
 from pathlib import Path
 from typing import Sequence
-import altair as alt
+
 import numpy as np
 import polars as pl
-from returns.maybe import Nothing, Some
+from returns.maybe import Maybe, Nothing, Some
 from returns.result import Failure, Result, Success
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+for extra_path in (
+    REPO_ROOT,
+    REPO_ROOT / "packages" / "tme_datasets" / "src",
+    REPO_ROOT / "packages" / "tme_response" / "src",
+):
+    if str(extra_path) not in sys.path:
+        sys.path.insert(0, str(extra_path))
 
 from tme_datasets.paths import find_repo_root
 from tme_response import (
+    DEFAULT_IATLAS_COHORTS,
+    DEFAULT_IATLAS_COMBINED_POOLS,
+    BenchmarkConfig,
+    BiomarkerClassifier,
+    EvaluationMode,
+    MultiOmicCohort,
     PredictionResult,
-    PredictorCategory,
+    StratumFilterConfig,
+    build_all_32_classifiers,
+    build_comparator_classifiers,
     calculate_c_index_bootstrap,
     calculate_decision_curve,
-    compute_ayers_ifng6_score,
-    compute_cd8_duo_score,
-    compute_cd8_infiltrate_predictor,
-    compute_cristescu_gep_score,
-    compute_cyt_score,
-    compute_davoli_cis_score,
-    compute_dna_rna_composite,
-    compute_fehrenbacher_teff_score,
-    compute_freeman_pgm_score,
-    compute_genebio_target_score,
-    compute_gep_score,
-    compute_huang_nrs_score,
-    compute_impres_score,
-    compute_ipres_score,
-    compute_jiang_ctls_score,
-    compute_jiang_tams_score,
-    compute_jiang_texh_score,
-    compute_kong_netbio_score,
-    compute_messina_cks_score,
-    compute_nurmik_cafs_score,
-    compute_roh_is_score,
-    compute_single_gene_score,
-    compute_tide_score,
-    compute_wu_mias_score,
+    collect_required_genes,
     create_c_index_forest_plot,
     create_cox_hr_forest_plot,
     create_dca_net_benefit_chart,
+    evaluate_oof_survival_and_dca,
     export_chart_svg,
     fit_univariable_cox,
     get_cohort_display_label,
+    load_consensus_meta42_resources,
     load_multi_omic_cohort,
-    standardize_prediction_scores,
+    run_multi_stratum_benchmark,
 )
 
-DEFAULT_IATLAS_COHORTS = (
-    "Hugo-iAtlas",
-    "Riaz-iAtlas",
-    "Liu-iAtlas",
-    "Gide-iAtlas",
-    "Rosenberg-iAtlas",
-    "McDermott-iAtlas",
-    "Padron-iAtlas",
-    "Anders-iAtlas",
-    "Choueiri-iAtlas",
-)
-
-COMBINED_COHORT_SPECS = {
-    "Melanoma-Combined": {
-        "cancer_type": "Melanoma",
-        "cohort_ids": ["Hugo-iAtlas", "Riaz-iAtlas", "Liu-iAtlas", "Gide-iAtlas"],
-    },
-    "RenalCell-Combined": {
-        "cancer_type": "Renal Cell Car RCC",
-        "cohort_ids": ["McDermott-iAtlas", "Choueiri-iAtlas"],
-    },
-    "PanCancer-Combined": {
-        "cancer_type": "Pan-Cancer",
-        "cohort_ids": list(DEFAULT_IATLAS_COHORTS),
-    },
+COMBINED_COHORT_SPECS: dict[str, dict[str, object]] = {
+    spec.pool_id: {
+        "cancer_type": spec.cancer_type,
+        "cohort_ids": list(spec.member_cohort_ids),
+    }
+    for spec in DEFAULT_IATLAS_COMBINED_POOLS
 }
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Benchmark Survival (C-index, Cox HR) and DCA on iAtlas cohorts."
+        description="Benchmark out-of-sample Survival (C-index, Cox HR) and precalibrated DCA on iAtlas cohorts."
     )
     parser.add_argument(
         "--cohorts",
         type=str,
         default=",".join(DEFAULT_IATLAS_COHORTS),
         help="Comma-separated list of iAtlas cohort IDs.",
+    )
+    parser.add_argument(
+        "--classifier-preset",
+        type=str,
+        choices=["comparators", "all_32"],
+        default="comparators",
+        help="Classifier family preset (default: comparators).",
+    )
+    parser.add_argument(
+        "--stage3c-dir",
+        type=Path,
+        default=Path("data/output/manuscript_pipeline/3c_iatlas_instaprism_milopy_benchmark"),
+        help="Stage 3c directory when --classifier-preset all_32 is used.",
     )
     parser.add_argument(
         "--output-dir",
@@ -112,89 +105,11 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--enable-combined-pools",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
         default=True,
         help="Enable combined cancer-type and pan-cancer cohort pools (default: True).",
     )
     return parser.parse_args()
-
-
-def compute_standard_predictors(cohort) -> list[PredictionResult]:
-    """Compute standard ICB predictors for a given cohort."""
-    predictors: list[PredictionResult] = []
-
-    # 1. Single-Gene Predictors
-    for gene in ["CXCL9", "CD8A", "PDCD1", "CD274", "CTLA4"]:
-        match compute_single_gene_score(cohort, gene):
-            case Success(pred):
-                predictors.append(pred)
-            case Failure(_):
-                pass
-
-    # 2. Curated Table S2 Baseline Signatures
-    for fn in [
-        compute_cyt_score,
-        compute_impres_score,
-        compute_gep_score,
-        lambda c: compute_ipres_score(c, invert_for_response=True),
-        compute_genebio_target_score,
-        compute_cd8_duo_score,
-        compute_davoli_cis_score,
-        compute_fehrenbacher_teff_score,
-        compute_freeman_pgm_score,
-        compute_huang_nrs_score,
-        compute_ayers_ifng6_score,
-        compute_jiang_ctls_score,
-        lambda c: compute_jiang_tams_score(c, invert_for_response=True),
-        compute_jiang_texh_score,
-        compute_messina_cks_score,
-        lambda c: compute_nurmik_cafs_score(c, invert_for_response=True),
-        compute_roh_is_score,
-        compute_wu_mias_score,
-        compute_cristescu_gep_score,
-        compute_kong_netbio_score,
-    ]:
-        match fn(cohort):
-            case Success(pred):
-                predictors.append(pred)
-            case Failure(_):
-                pass
-
-    match compute_tide_score(cohort, invert_for_response=True):
-        case Success(pred):
-            predictors.append(pred)
-        case Failure(_):
-            pass
-
-    match compute_cd8_infiltrate_predictor(cohort):
-        case Success(pred):
-            predictors.append(pred)
-        case Failure(_):
-            pass
-
-    if isinstance(cohort.tmb_scores, Some):
-        tmb_df = cohort.tmb_scores.unwrap()
-        predictors.append(
-            PredictionResult(
-                predictor_name="TMB_Genomic",
-                category=PredictorCategory.GENOMIC,
-                predictions=tmb_df.select([
-                    pl.col("sample_id"),
-                    pl.col("tmb_per_mb").alias("score"),
-                ]),
-            )
-        )
-        match compute_single_gene_score(cohort, "CXCL9"):
-            case Success(cxcl9_pred):
-                match compute_dna_rna_composite(cohort, cxcl9_pred):
-                    case Success(comp_pred):
-                        predictors.append(comp_pred)
-                    case Failure(_):
-                        pass
-            case Failure(_):
-                pass
-
-    return predictors
 
 
 def evaluate_cohort_survival(
@@ -204,34 +119,25 @@ def evaluate_cohort_survival(
     cancer_type: str,
     n_bootstrap: int = 500,
 ) -> list[dict[str, object]]:
-    """Evaluate Harrell's C-index and Univariable Cox Models for OS and PFS."""
+    """Evaluate Harrell's C-index and Univariable Cox Models for OS and PFS on precomputed OOF predictions."""
     records: list[dict[str, object]] = []
-
-    endpoints = [
+    endpoints = (
         ("OS", "os_months", "os_event"),
         ("PFS", "pfs_months", "pfs_event"),
-    ]
+    )
 
     for ep_name, time_col, event_col in endpoints:
         if time_col not in clinical_df.columns or event_col not in clinical_df.columns:
             continue
-
         clin_sub = clinical_df.filter(
             pl.col(time_col).is_not_null()
-            & pl.col(time_col).is_finite()
-            & (pl.col(time_col) > 0)
+            & pl.col(time_col).cast(pl.Float64).is_finite()
+            & (pl.col(time_col).cast(pl.Float64) > 0)
             & pl.col(event_col).is_not_null()
-            & pl.col(event_col).is_finite()
+            & pl.col(event_col).cast(pl.Float64).is_finite()
         )
-
-        n_samples = len(clin_sub)
-        if n_samples < 5:
+        if len(clin_sub) < 5 or int(clin_sub[event_col].cast(pl.Int64).sum()) < 2:
             continue
-
-        n_events = int(clin_sub[event_col].cast(pl.Int64).sum())
-        if n_events < 2:
-            continue
-
 
         for pred in predictors:
             merged = clin_sub.join(pred.predictions, on="sample_id", how="inner").filter(
@@ -240,34 +146,39 @@ def evaluate_cohort_survival(
             if len(merged) < 5:
                 continue
 
-            times = merged[time_col].to_numpy()
-            events = merged[event_col].to_numpy()
-            scores = merged["score"].to_numpy()
-
-            # 1. C-index bootstrap
-            c_res = calculate_c_index_bootstrap(
-                times, events, scores, n_bootstrap=n_bootstrap, seed=42
+            times = merged[time_col].cast(pl.Float64).to_list()
+            events = merged[event_col].cast(pl.Int64).to_list()
+            scores = merged["score"].cast(pl.Float64).to_list()
+            strata_maybe: Maybe[Sequence[str | int]] = (
+                Some([str(v) for v in merged["_source_cohort"].to_list()])
+                if "_source_cohort" in merged.columns
+                else Nothing
             )
-            # 2. Cox Proportional Hazards
-            cox_res = fit_univariable_cox(times, events, scores, standardize_score=True)
+
+            c_res = calculate_c_index_bootstrap(times, events, scores, n_bootstrap=n_bootstrap, seed=42)
+            cox_res = fit_univariable_cox(times, events, scores, standardize_score=True, strata=strata_maybe)
 
             c_val, ci_l, ci_u, p_c = np.nan, np.nan, np.nan, np.nan
-            if isinstance(c_res, Success):
-                ci_model = c_res.unwrap()
-                c_val = ci_model.c_index
-                ci_l = ci_model.ci_lower
-                ci_u = ci_model.ci_upper
-                p_c = ci_model.p_value_vs_half
+            match c_res:
+                case Success(ci_model):
+                    c_val = ci_model.c_index
+                    ci_l = ci_model.ci_lower
+                    ci_u = ci_model.ci_upper
+                    p_c = ci_model.p_value_vs_half
+                case Failure(_):
+                    pass
 
             hr_val, hr_l, hr_u, coef, bse, p_cox = np.nan, np.nan, np.nan, np.nan, np.nan, np.nan
-            if isinstance(cox_res, Success):
-                cox_model = cox_res.unwrap()
-                hr_val = cox_model.hazard_ratio
-                hr_l = cox_model.hr_ci_lower
-                hr_u = cox_model.hr_ci_upper
-                coef = cox_model.coefficient
-                bse = cox_model.se_coefficient
-                p_cox = cox_model.p_value
+            match cox_res:
+                case Success(cox_model):
+                    hr_val = cox_model.hazard_ratio
+                    hr_l = cox_model.hr_ci_lower
+                    hr_u = cox_model.hr_ci_upper
+                    coef = cox_model.coefficient
+                    bse = cox_model.se_coefficient
+                    p_cox = cox_model.p_value
+                case Failure(_):
+                    pass
 
             if np.isfinite(c_val) or np.isfinite(hr_val):
                 records.append({
@@ -277,7 +188,7 @@ def evaluate_cohort_survival(
                     "category": pred.category.value,
                     "endpoint": ep_name,
                     "n_samples": len(merged),
-                    "n_events": int(np.sum(events)),
+                    "n_events": int(sum(events)),
                     "c_index": c_val,
                     "ci_lower": ci_l,
                     "ci_upper": ci_u,
@@ -289,7 +200,6 @@ def evaluate_cohort_survival(
                     "se_coefficient": bse,
                     "p_value_cox": p_cox,
                 })
-
     return records
 
 
@@ -299,36 +209,22 @@ def evaluate_cohort_dca(
     cohort_id: str,
     thresholds: Sequence[float] | None = None,
 ) -> list[dict[str, object]]:
-    """Evaluate Decision Curve Analysis (DCA) for standard Pre-treatment binary response."""
+    """Evaluate precalibrated Decision Curve Analysis (DCA) strictly without test-label Platt refitting."""
     records: list[dict[str, object]] = []
-
     if "response_binary" not in clinical_df.columns:
         return records
 
-    # Keep baseline / pre-treatment samples
-    has_tp = "biopsy_timepoint" in clinical_df.columns
     resp_sub = clinical_df.filter(
-        pl.col("response_binary").is_not_null()
-        & pl.col("response_binary").is_finite()
-        & (
-            pl.col("biopsy_timepoint").is_in(["Pre", "Unknown"])
-            if has_tp
-            else pl.lit(True)
-        )
+        pl.col("response_binary").is_not_null() & pl.col("response_binary").cast(pl.Float64).is_finite()
     )
-
-
-
     n_samples = len(resp_sub)
     if n_samples < 10:
         return records
 
     n_resp = int(resp_sub["response_binary"].cast(pl.Int64).sum())
-    n_non = n_samples - n_resp
-    if n_resp < 3 or n_non < 3:
+    if n_resp < 3 or (n_samples - n_resp) < 3:
         return records
 
-    # Evaluate each predictor
     seen_baselines = False
     for pred in predictors:
         merged = resp_sub.join(pred.predictions, on="sample_id", how="inner").filter(
@@ -336,222 +232,193 @@ def evaluate_cohort_dca(
         )
         if len(merged) < 10:
             continue
-
+        prob_maybe: Maybe[Sequence[float]] = (
+            Some(merged["probability"].fill_null(0.5).cast(pl.Float64).to_list())
+            if "probability" in merged.columns
+            else Nothing
+        )
         match calculate_decision_curve(
-            merged["response_binary"].to_numpy(),
-            merged["score"].to_numpy(),
+            merged["response_binary"].cast(pl.Int64).to_list(),
+            merged["score"].cast(pl.Float64).to_list(),
             predictor_name=pred.predictor_name,
             thresholds=thresholds,
-            calibration="logistic",
+            calibration="precalibrated",
+            y_prob=prob_maybe,
         ):
             case Success(dca_df):
                 for row in dca_df.to_dicts():
                     strat = str(row["strategy"])
-                    # Avoid duplicating Treat All / Treat None multiple times per cohort
                     if strat in ("Treat All", "Treat None"):
                         if not seen_baselines:
-                            row["cohort_id"] = cohort_id
-                            records.append(row)
+                            records.append(dict(row) | {"cohort_id": cohort_id})
                     else:
-                        row["cohort_id"] = cohort_id
-                        records.append(row)
+                        records.append(dict(row) | {"cohort_id": cohort_id})
                 seen_baselines = True
             case Failure(_):
                 pass
-
     return records
+
+
+def _resolve_classifiers(
+    preset: str,
+    stage3c_dir: Path,
+    repo_root: Path,
+) -> Result[tuple[BiomarkerClassifier, ...], str]:
+    if preset == "comparators":
+        return Success(build_comparator_classifiers())
+
+    env_data = os.environ.get("TME_DATA_DIR", "").strip()
+    candidates: list[Path] = [
+        stage3c_dir if stage3c_dir.is_absolute() else repo_root / stage3c_dir,
+        repo_root / "output/manuscript_pipeline/3c_iatlas_instaprism_milopy_benchmark",
+        repo_root / "data/output/manuscript_pipeline/3c_iatlas_instaprism_milopy_benchmark",
+    ]
+    if env_data:
+        candidates.insert(
+            1, Path(env_data) / "output/manuscript_pipeline/3c_iatlas_instaprism_milopy_benchmark"
+        )
+    candidates.append(Path("/storage/halu/data/output/manuscript_pipeline/3c_iatlas_instaprism_milopy_benchmark"))
+
+    for cand in candidates:
+        phi_3b = cand.parent / "3b_pan_cohort_unified_deconv_benchmark" / "unified_reference_phi_meta.parquet"
+        frac_3c = cand / "fractions" / "raw_instaprism_Consensus-Meta42_on_PanCancer-Combined.parquet"
+        if phi_3b.exists() or frac_3c.exists():
+            return load_consensus_meta42_resources(cand).map(build_all_32_classifiers)
+    return Failure(f"Could not locate Stage 3b/3c resources near {stage3c_dir}")
 
 
 def run_survival_and_dca_benchmark(
     cohorts: Sequence[str] = DEFAULT_IATLAS_COHORTS,
-    output_dir: Path = Path("output/benchmarks/iatlas_roc_auc"),
+    output_dir: Path = Path("output/manuscript_pipeline/3e3_benchmark_survival_and_dca"),
     n_bootstrap: int = 500,
     enable_combined_pools: bool = True,
+    classifier_preset: str = "comparators",
+    stage3c_dir: Path = Path("data/output/manuscript_pipeline/3c_iatlas_instaprism_milopy_benchmark"),
 ) -> tuple[pl.DataFrame, pl.DataFrame]:
-    """Execute end-to-end survival (OS/PFS) and Decision Curve Analysis across cohorts."""
+    """Execute strict LOCO survival (OS/PFS) and precalibrated Decision Curve Analysis across cohorts."""
     repo_root = find_repo_root()
-    output_dir.mkdir(parents=True, exist_ok=True)
+    resolved_out = output_dir if output_dir.is_absolute() else repo_root / output_dir
+    resolved_out.mkdir(parents=True, exist_ok=True)
 
-    cohort_list = list(cohorts)
-    print(f"=== Starting Survival & Decision Curve Analysis Benchmark ===")
-    print(f"Target Cohorts ({len(cohort_list)}): {', '.join(cohort_list)}")
-    print(f"Output Directory: {output_dir}")
-    print(f"Bootstrap Resamples: {n_bootstrap}")
+    match _resolve_classifiers(classifier_preset, stage3c_dir, repo_root):
+        case Failure(err):
+            print(f"Classifier resolution failed: {err}", file=sys.stderr)
+            return pl.DataFrame(), pl.DataFrame()
+        case Success(classifiers):
+            pass
 
-    all_survival_records: list[dict[str, object]] = []
-    all_dca_records: list[dict[str, object]] = []
+    req_genes = collect_required_genes(classifiers)
+    loaded_cohorts: list[MultiOmicCohort] = []
+    raw_map: dict[str, MultiOmicCohort] = {}
 
-
-    # Cache for cohort pooling
-    cohort_cache: dict[str, dict[str, object]] = {}
-
-    # 1. Process Individual Cohorts
-    for cohort_id in cohort_list:
-        print(f"\n--- Loading Cohort: {cohort_id} ---")
-        match load_multi_omic_cohort(cohort_id, repo_root=repo_root, filter_baseline=False):
+    for cid in cohorts:
+        match load_multi_omic_cohort(cid, repo_root=repo_root, filter_baseline=False):
             case Failure(err):
-                print(f"  [SKIPPED] Failed to load {cohort_id}: {err}")
-                continue
-            case Success(cohort):
-                predictors = compute_standard_predictors(cohort)
-                print(f"  Calculated {len(predictors)} predictors.")
-
-                # Save into cache
-                cohort_cache[cohort_id] = {
-                    "cancer_type": cohort.cancer_type,
-                    "clinical": cohort.clinical_annotations,
-                    "predictors": predictors,
-                }
-
-                # Evaluate Survival
-                surv_records = evaluate_cohort_survival(
-                    predictors=predictors,
-                    clinical_df=cohort.clinical_annotations,
-                    cohort_id=cohort.cohort_id,
-                    cancer_type=cohort.cancer_type,
-                    n_bootstrap=n_bootstrap,
-                )
-                print(f"  Survival evaluations: {len(surv_records)} records.")
-                all_survival_records.extend(surv_records)
-
-                # Evaluate DCA
-                dca_records = evaluate_cohort_dca(
-                    predictors=predictors,
-                    clinical_df=cohort.clinical_annotations,
-                    cohort_id=cohort.cohort_id,
-                )
-                print(f"  DCA evaluations: {len(dca_records)} points.")
-                all_dca_records.extend(dca_records)
-
-    # 2. Process Combined Cohort Pools with Standardized Scores
-    if enable_combined_pools:
-        print("\n=== Constructing Combined Cohort Pools (Standardized Scores) ===")
-        for pool_name, pool_spec in COMBINED_COHORT_SPECS.items():
-
-            pool_cohort_ids = [cid for cid in pool_spec["cohort_ids"] if cid in cohort_cache]
-            if len(pool_cohort_ids) < 2:
-                continue
-
-            cancer_type = pool_spec["cancer_type"]
-            print(f"\n--- Pool: {pool_name} ({len(pool_cohort_ids)} cohorts: {', '.join(pool_cohort_ids)}) ---")
-
-            # Combine clinical annotations
-            pooled_clinical_list = []
-            for cid in pool_cohort_ids:
-                c_df = cohort_cache[cid]["clinical"]
-                c_df_clean = c_df.with_columns([
-                    pl.col(c).cast(pl.String)
-                    for c, dt in zip(c_df.columns, c_df.dtypes)
-                    if dt in (pl.Categorical, pl.Object)
-                ])
-                pooled_clinical_list.append(c_df_clean)
-            pooled_clinical = pl.concat(pooled_clinical_list, how="diagonal_relaxed")
-
-
-            # Standardize and pool predictors
-            pooled_predictors: list[PredictionResult] = []
-            all_pred_names = {
-                p.predictor_name for cid in pool_cohort_ids for p in cohort_cache[cid]["predictors"]
-            }
-
-            for p_name in sorted(all_pred_names):
-                pred_pieces = []
-                cat = PredictorCategory.SIGNATURE
-                for cid in pool_cohort_ids:
-                    matching = [p for p in cohort_cache[cid]["predictors"] if p.predictor_name == p_name]
-                    if matching:
-                        cat = matching[0].category
-                        std_p = standardize_prediction_scores(matching[0])
-                        pred_pieces.append(std_p.predictions)
-
-                if len(pred_pieces) >= 2:
-                    pooled_preds_df = pl.concat(pred_pieces, how="vertical")
-                    pooled_predictors.append(
-                        PredictionResult(
-                            predictor_name=p_name,
-                            category=cat,
-                            predictions=pooled_preds_df,
-                        )
+                print(f"  [SKIPPED] Failed to load {cid}: {err}", flush=True)
+            case Success(full_c):
+                raw_map[full_c.cohort_id] = full_c
+                keep_cols = [
+                    "sample_id",
+                    *(c for c in full_c.expression_tpm.columns if c in req_genes),
+                ]
+                loaded_cohorts.append(
+                    MultiOmicCohort(
+                        cohort_id=full_c.cohort_id,
+                        cancer_type=full_c.cancer_type,
+                        sample_ids=full_c.sample_ids,
+                        expression_tpm=full_c.expression_tpm.select(keep_cols)
+                        if req_genes
+                        else full_c.expression_tpm,
+                        clinical_annotations=full_c.clinical_annotations,
+                        tmb_scores=full_c.tmb_scores,
+                        driver_mutations=full_c.driver_mutations,
+                        cna_scores=full_c.cna_scores,
                     )
+                )
 
-            # Evaluate pooled survival
-            surv_records = evaluate_cohort_survival(
-                predictors=pooled_predictors,
-                clinical_df=pooled_clinical,
-                cohort_id=pool_name,
-                cancer_type=cancer_type,
-                n_bootstrap=n_bootstrap,
-            )
+    print(
+        f"=== Running Strict LOCO Benchmark for Survival & DCA ({len(loaded_cohorts)} Cohorts x {len(classifiers)} Classifiers) ===",
+        flush=True,
+    )
+    match run_multi_stratum_benchmark(
+        raw_cohorts=loaded_cohorts,
+        classifiers=classifiers,
+        config=BenchmarkConfig(
+            mode=EvaluationMode.LOCO,
+            n_bootstrap=max(100, min(n_bootstrap, 500)),
+            enable_combined_pools=enable_combined_pools,
+        ),
+        stratum_config=StratumFilterConfig(
+            min_samples=10,
+            min_class_samples=3,
+            selected_strata=Some(("Pre_Standard",)),
+        ),
+        verbose=True,
+    ):
+        case Failure(err):
+            print(f"LOCO benchmark failed during survival/DCA run: {err}", file=sys.stderr)
+            return pl.DataFrame(), pl.DataFrame()
+        case Success(suite):
+            oof_pre = suite.out_of_fold_predictions.get("Pre_Standard", {})
 
-            print(f"  Pooled Survival evaluations: {len(surv_records)} records.")
-            all_survival_records.extend(surv_records)
-
-            # Evaluate pooled DCA
-            dca_records = evaluate_cohort_dca(
-                predictors=pooled_predictors,
-                clinical_df=pooled_clinical,
-                cohort_id=pool_name,
-            )
-            print(f"  Pooled DCA evaluations: {len(dca_records)} points.")
-            all_dca_records.extend(dca_records)
-
-    # 3. Export Tabular Datasets
-    survival_df = pl.DataFrame(all_survival_records)
-    dca_df = pl.DataFrame(all_dca_records)
+    pool_tuples = (
+        tuple((s.pool_id, s.cancer_type, s.member_cohort_ids) for s in DEFAULT_IATLAS_COMBINED_POOLS)
+        if enable_combined_pools
+        else ()
+    )
+    survival_df, dca_df = evaluate_oof_survival_and_dca(
+        raw_cohorts=raw_map,
+        oof_predictions_by_cohort=oof_pre,
+        combined_pools=pool_tuples,
+        n_bootstrap=n_bootstrap,
+    )
 
     if not survival_df.is_empty():
-        surv_parquet = output_dir / "survival_benchmark_metrics.parquet"
-        surv_csv = output_dir / "survival_benchmark_metrics.csv"
+        surv_parquet = resolved_out / "survival_benchmark_metrics.parquet"
+        surv_csv = resolved_out / "survival_benchmark_metrics.csv"
         survival_df.write_parquet(surv_parquet)
         survival_df.write_csv(surv_csv)
-        print(f"\nSaved Survival benchmark dataset: {surv_parquet} ({len(survival_df)} records)")
+        print(f"\nSaved Survival benchmark dataset: {surv_parquet} ({len(survival_df)} records)", flush=True)
 
     if not dca_df.is_empty():
-        dca_parquet = output_dir / "dca_benchmark_metrics.parquet"
-        dca_csv = output_dir / "dca_benchmark_metrics.csv"
+        dca_parquet = resolved_out / "dca_benchmark_metrics.parquet"
+        dca_csv = resolved_out / "dca_benchmark_metrics.csv"
         dca_df.write_parquet(dca_parquet)
         dca_df.write_csv(dca_csv)
-        print(f"Saved DCA benchmark dataset: {dca_parquet} ({len(dca_df)} records)")
+        print(f"Saved DCA benchmark dataset: {dca_parquet} ({len(dca_df)} records)", flush=True)
 
-    # 4. Generate Publication Vector Visualizations (Altair -> SVG)
-    print("\n=== Generating Publication Vector Graphics (SVGs) ===")
-
-    # A. Survival Forest Plots (OS and PFS)
+    print("\n=== Generating Publication Vector Graphics (SVGs) ===", flush=True)
     if not survival_df.is_empty():
         primary_cohorts_surv = survival_df.filter(
             ~pl.col("cohort_id").is_in(["Melanoma-Combined", "RenalCell-Combined", "PanCancer-Combined"])
         )
-
-        for ep in ["OS", "PFS"]:
-            # C-index forest
+        for ep in ("OS", "PFS"):
+            ep_label: str = ep
             match create_c_index_forest_plot(
                 primary_cohorts_surv,
-                endpoint=ep,
-                title=f"Cross-Cohort Predictor Discrimination for {ep} (Harrell's C-index ± 95% CI)",
+                endpoint=ep_label,
+                title=f"Cross-Cohort Out-of-Sample Discrimination for {ep_label} (Harrell's C-index ± 95% CI)",
             ):
                 case Success(chart):
-                    svg_p = output_dir / f"fig_survival_c_index_{ep.lower()}_forest.svg"
-                    export_chart_svg(chart, svg_p)
+                    svg_p = resolved_out / f"fig_survival_c_index_{ep_label.lower()}_forest.svg"
+                    _ = export_chart_svg(chart, svg_p)
                     print(f"Saved: {svg_p}")
                 case Failure(err):
-                    print(f"Failed C-index forest for {ep}: {err}")
+                    print(f"Failed C-index forest for {ep_label}: {err}")
 
-            # Cox HR forest
             match create_cox_hr_forest_plot(
                 primary_cohorts_surv,
-                endpoint=ep,
-                title=f"Hazard Ratio per 1-SD Increase for {ep} (Univariable Cox Model)",
+                endpoint=ep_label,
+                title=f"Out-of-Sample Hazard Ratio per 1-SD Increase for {ep_label} (Univariable Cox Model)",
             ):
                 case Success(chart):
-                    svg_p = output_dir / f"fig_survival_cox_hr_{ep.lower()}_forest.svg"
-                    export_chart_svg(chart, svg_p)
+                    svg_p = resolved_out / f"fig_survival_cox_hr_{ep_label.lower()}_forest.svg"
+                    _ = export_chart_svg(chart, svg_p)
                     print(f"Saved: {svg_p}")
                 case Failure(err):
-                    print(f"Failed Cox HR forest for {ep}: {err}")
+                    print(f"Failed Cox HR forest for {ep_label}: {err}")
 
-    # B. Decision Curve Analysis (DCA) Charts
     if not dca_df.is_empty():
-        # Pan-cohort mean DCA: average net benefit and avoided interventions per threshold & strategy
         pan_dca = (
             dca_df.filter(
                 ~pl.col("cohort_id").is_in(["Melanoma-Combined", "RenalCell-Combined", "PanCancer-Combined"])
@@ -564,52 +431,51 @@ def run_survival_and_dca_benchmark(
             ])
             .sort("threshold")
         )
-
         match create_dca_net_benefit_chart(
             pan_dca,
-            title="Pan-Cohort Decision Curve Analysis (Mean Net Clinical Benefit)",
+            title="Pan-Cohort Out-of-Sample Decision Curve Analysis (Mean Net Clinical Benefit)",
         ):
             case Success(chart):
-                svg_p = output_dir / "fig_dca_net_benefit_pan_cohort.svg"
-                export_chart_svg(chart, svg_p)
+                svg_p = resolved_out / "fig_dca_net_benefit_pan_cohort.svg"
+                _ = export_chart_svg(chart, svg_p)
                 print(f"Saved: {svg_p}")
             case Failure(err):
                 print(f"Failed Pan-Cohort DCA chart: {err}")
 
-        # Individual Cohort DCA Charts
         for cid in dca_df["cohort_id"].unique().to_list():
             cid_dca = dca_df.filter(pl.col("cohort_id") == cid)
             if not cid_dca.is_empty():
-                cohort_dir = output_dir / "cohorts" / cid
+                cohort_dir = resolved_out / "cohorts" / str(cid)
                 cohort_dir.mkdir(parents=True, exist_ok=True)
-                clean_cid_title = get_cohort_display_label(cid)
+                clean_cid_title = get_cohort_display_label(str(cid))
                 match create_dca_net_benefit_chart(
                     cid_dca,
-                    title=f"Decision Curve Analysis (Net Clinical Benefit) - {clean_cid_title}",
+                    title=f"Out-of-Sample Decision Curve Analysis - {clean_cid_title}",
                 ):
                     case Success(chart):
                         cohort_svg = cohort_dir / "fig_dca_net_benefit.svg"
-                        export_chart_svg(chart, cohort_svg)
-                        if cid == "Gide-iAtlas":
-                            export_chart_svg(chart, output_dir / "fig_dca_net_benefit_gide.svg")
+                        _ = export_chart_svg(chart, cohort_svg)
+                        if str(cid) == "Gide-iAtlas":
+                            _ = export_chart_svg(chart, resolved_out / "fig_dca_net_benefit_gide.svg")
                     case Failure(err):
                         print(f"Failed DCA chart for {cid}: {err}")
 
-    print("\n=== Survival & DCA Benchmark Finished Successfully ===")
+    print("\n=== Out-of-Sample Survival & DCA Benchmark Finished Successfully ===", flush=True)
     return survival_df, dca_df
 
 
 def main() -> None:
     args = parse_args()
     cohort_list = [c.strip() for c in args.cohorts.split(",") if c.strip()]
-    run_survival_and_dca_benchmark(
+    _ = run_survival_and_dca_benchmark(
         cohorts=cohort_list,
         output_dir=args.output_dir,
         n_bootstrap=args.n_bootstrap,
-        enable_combined_pools=args.enable_combined_pools,
+        enable_combined_pools=bool(args.enable_combined_pools),
+        classifier_preset=args.classifier_preset,
+        stage3c_dir=args.stage3c_dir,
     )
 
 
 if __name__ == "__main__":
     main()
-

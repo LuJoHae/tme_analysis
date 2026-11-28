@@ -1,13 +1,10 @@
 #!/usr/bin/env python3
-"""Master pipeline for cohort-individual single-cell reference sampling, classifier HPO, and benchmark integration.
+"""Exploratory pipeline for cohort-individual single-cell reference sampling and classifier HPO.
 
-Optimizes single-cell reference construction and downstream predictive classifiers
-individually for all primary clinical cohorts (Hugo, Riaz, Liu, Gide, Rosenberg,
-McDermott, Choueiri, Padron, Anders) to maximize in-cohort ROC-AUC and PR-AUC,
-permitting slight overfitting (deeper trees, relaxed regularization, pairwise ratios),
-evaluates within-cohort standardized pooled meta-cohorts, appends metrics into
-output/benchmarks/iatlas_roc_auc/iatlas_benchmark_metrics.parquet, and regenerates
-publication vector figures.
+NOTE (Zero-Leakage Isolation): Because ASHA hyperparameter optimization is tuned per cohort without
+outer nested cross-validation, outputs from this exploratory upper-bound experiment are written strictly
+to an isolated directory (`output/reference_sampling_hpo/exploratory_in_cohort_metrics`) and NEVER
+merged into canonical out-of-sample `iatlas_benchmark_metrics.parquet` tables.
 """
 
 from __future__ import annotations
@@ -299,8 +296,8 @@ def main() -> None:
     parser.add_argument(
         "--benchmark-dir",
         type=Path,
-        default=Path("output/benchmarks/iatlas_roc_auc"),
-        help="Directory containing official iatlas_benchmark_metrics.parquet.",
+        default=Path("output/reference_sampling_hpo/exploratory_in_cohort_metrics"),
+        help="Isolated output directory for exploratory non-nested cohort HPO metrics (never overwrites canonical LOCO/CV tables).",
     )
     parser.add_argument(
         "--benchmark-mode",
@@ -686,10 +683,11 @@ def main() -> None:
                 })
 
     # -------------------------------------------------------------
-    # Step 10: Append Records to Official Benchmark Parquet & CSV
+    # Step 10: Write Exploratory Records to Isolated HPO Directory
     # -------------------------------------------------------------
-    parquet_path = args.benchmark_dir / "iatlas_benchmark_metrics.parquet"
-    csv_path = args.benchmark_dir / "iatlas_benchmark_metrics.csv"
+    args.benchmark_dir.mkdir(parents=True, exist_ok=True)
+    parquet_path = args.benchmark_dir / "exploratory_cohort_hpo_metrics.parquet"
+    csv_path = args.benchmark_dir / "exploratory_cohort_hpo_metrics.csv"
 
     if new_benchmark_records:
         new_df = pl.DataFrame(new_benchmark_records)

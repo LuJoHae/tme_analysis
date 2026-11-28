@@ -2,7 +2,8 @@
 """3e1_benchmark_iatlas_icb_predictors.py: Unified Out-of-Sample Benchmark CLI for ICB Biomarkers.
 
 Thin imperative shell delegating all cross-validation (`LOCO`, `5x5 Repeated Stratified K-Fold CV`,
-or explicit `Holdout`) and 7-metric evaluation to `tme_response.run_multi_stratum_benchmark`.
+or explicit `Holdout`), 7-metric evaluation, OS/PFS survival, and precalibrated Decision Curve Analysis
+to `tme_response.run_multi_stratum_benchmark` and `tme_response.evaluate_oof_survival_and_dca`.
 Every biomarker in the selected classifier list is fitted strictly on training splits and evaluated
 strictly on disjoint held-out splits (in-sample evaluation is banned).
 """
@@ -10,12 +11,13 @@ strictly on disjoint held-out splits (in-sample evaluation is banned).
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from pathlib import Path
-from typing import Sequence
+from typing import Mapping, Sequence
 
 import polars as pl
-from returns.maybe import Maybe, Nothing, Some
+from returns.maybe import Maybe, Some
 from returns.result import Failure, Result, Success
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -34,13 +36,18 @@ from tme_response import (
     BenchmarkConfig,
     BenchmarkSuiteOutput,
     BiomarkerClassifier,
+    DeconvClassifierResources,
     EvaluationMode,
     MultiOmicCohort,
     StratumFilterConfig,
+    build_all_32_classifiers,
+    build_all_47_classifiers,
     build_comparator_classifiers,
     build_supervised_panel_classifiers,
     collect_required_genes,
+    evaluate_oof_survival_and_dca,
     generate_combinatorial_strata,
+    load_consensus_meta42_resources,
     load_multi_omic_cohort,
     run_multi_stratum_benchmark,
     select_classifiers_by_name,
@@ -59,6 +66,7 @@ __all__ = [
     "DEFAULT_IATLAS_COHORTS",
     "generate_combinatorial_strata",
     "main",
+    "resolve_stage3c_dir",
 ]
 
 
@@ -88,9 +96,21 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--classifier-preset",
         type=str,
-        choices=["comparators", "supervised_panels", "comparators_and_supervised"],
+        choices=[
+            "comparators",
+            "all_32",
+            "supervised_panels",
+            "comparators_and_supervised",
+            "all_32_and_supervised",
+        ],
         default="comparators",
         help="Classifier family preset from tme_response.classifiers (default: 31 comparators).",
+    )
+    parser.add_argument(
+        "--stage3c-dir",
+        type=Path,
+        default=Path("data/output/manuscript_pipeline/3c_iatlas_instaprism_milopy_benchmark"),
+        help="Stage 3c directory (adjacent to Stage 3b unified_reference_phi_meta.parquet) for all_32 presets.",
     )
     parser.add_argument(
         "--predictors",
@@ -134,24 +154,71 @@ def parse_args() -> argparse.Namespace:
         default=True,
         help="Enable combined cancer-type and pan-cancer cohort pools (default: True).",
     )
+    parser.add_argument(
+        "--common-sample-intersection",
+        action="store_true",
+        default=False,
+        help="Restrict each cohort to the exact sample intersection covered across all active classifiers.",
+    )
+    parser.add_argument(
+        "--include-survival-dca",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Export out-of-sample survival (OS/PFS) and precalibrated DCA parquets from LOCO/Holdout OOF predictions.",
+    )
     return parser.parse_args()
 
 
-def _resolve_classifiers(preset: str, predictors_csv: str) -> Result[tuple[BiomarkerClassifier, ...], str]:
+def resolve_stage3c_dir(explicit: Path, repo_root: Path) -> Result[Path, str]:
+    """Locate Stage 3c/3b deconvolution reference directory without hardcoded personal paths."""
+    env_data = os.environ.get("TME_DATA_DIR", "").strip()
+    candidates: list[Path] = [
+        explicit if explicit.is_absolute() else repo_root / explicit,
+        repo_root / "output/manuscript_pipeline/3c_iatlas_instaprism_milopy_benchmark",
+        repo_root / "data/output/manuscript_pipeline/3c_iatlas_instaprism_milopy_benchmark",
+    ]
+    if env_data:
+        candidates.insert(
+            1, Path(env_data) / "output/manuscript_pipeline/3c_iatlas_instaprism_milopy_benchmark"
+        )
+    candidates.append(Path("/storage/halu/data/output/manuscript_pipeline/3c_iatlas_instaprism_milopy_benchmark"))
+
+    for cand in candidates:
+        phi_3b = cand.parent / "3b_pan_cohort_unified_deconv_benchmark" / "unified_reference_phi_meta.parquet"
+        frac_3c = cand / "fractions" / "raw_instaprism_Consensus-Meta42_on_PanCancer-Combined.parquet"
+        if phi_3b.exists() or frac_3c.exists():
+            return Success(cand)
+    return Failure(f"Could not locate Stage 3b/3c Consensus-Meta42 resources near {explicit}")
+
+
+def _load_deconv_for_preset(explicit: Path, repo_root: Path) -> Result[DeconvClassifierResources, str]:
+    return resolve_stage3c_dir(explicit, repo_root).bind(load_consensus_meta42_resources)
+
+
+def _resolve_classifiers(
+    preset: str,
+    predictors_csv: str,
+    stage3c_dir: Path,
+    repo_root: Path,
+) -> Result[tuple[BiomarkerClassifier, ...], str]:
     match preset:
         case "comparators":
-            base: tuple[BiomarkerClassifier, ...] = build_comparator_classifiers()
+            base_res: Result[tuple[BiomarkerClassifier, ...], str] = Success(build_comparator_classifiers())
         case "supervised_panels":
-            base = build_supervised_panel_classifiers()
+            base_res = Success(build_supervised_panel_classifiers())
         case "comparators_and_supervised":
-            base = (*build_comparator_classifiers(), *build_supervised_panel_classifiers())
+            base_res = Success((*build_comparator_classifiers(), *build_supervised_panel_classifiers()))
+        case "all_32":
+            base_res = _load_deconv_for_preset(stage3c_dir, repo_root).map(build_all_32_classifiers)
+        case "all_32_and_supervised":
+            base_res = _load_deconv_for_preset(stage3c_dir, repo_root).map(build_all_47_classifiers)
         case other:
             return Failure(f"Unsupported classifier preset: '{other}'.")
 
     if not predictors_csv.strip():
-        return Success(base)
+        return base_res
     names = [p.strip() for p in predictors_csv.split(",") if p.strip()]
-    return select_classifiers_by_name(base, names)
+    return base_res.bind(lambda clfs: select_classifiers_by_name(clfs, names))
 
 
 def _load_trimmed_cohorts(
@@ -186,7 +253,14 @@ def _load_trimmed_cohorts(
     return loaded
 
 
-def _export_suite_bundle(suite: BenchmarkSuiteOutput, output_dir: Path, suffix: str) -> None:
+def _export_suite_bundle(
+    suite: BenchmarkSuiteOutput,
+    raw_cohort_map: Mapping[str, MultiOmicCohort],
+    output_dir: Path,
+    suffix: str,
+    enable_combined_pools: bool,
+    include_survival_dca: bool,
+) -> None:
     pq_path = output_dir / f"iatlas_benchmark_metrics{suffix}.parquet"
     csv_path = output_dir / f"iatlas_benchmark_metrics{suffix}.csv"
     suite.metrics_df.write_parquet(pq_path)
@@ -212,6 +286,30 @@ def _export_suite_bundle(suite: BenchmarkSuiteOutput, output_dir: Path, suffix: 
             case _:
                 pass
 
+    oof_pre = suite.out_of_fold_predictions.get("Pre_Standard", {})
+    if include_survival_dca and oof_pre:
+        pool_tuples = (
+            tuple((s.pool_id, s.cancer_type, s.member_cohort_ids) for s in DEFAULT_IATLAS_COMBINED_POOLS)
+            if enable_combined_pools
+            else ()
+        )
+        surv_df, dca_df = evaluate_oof_survival_and_dca(
+            raw_cohorts=raw_cohort_map,
+            oof_predictions_by_cohort=oof_pre,
+            combined_pools=pool_tuples,
+            n_bootstrap=500,
+        )
+        if not surv_df.is_empty():
+            surv_pq = output_dir / f"survival_benchmark_metrics{suffix}.parquet"
+            surv_df.write_parquet(surv_pq)
+            surv_df.write_csv(output_dir / f"survival_benchmark_metrics{suffix}.csv")
+            print(f"Saved: {surv_pq} ({len(surv_df)} records)", flush=True)
+        if not dca_df.is_empty():
+            dca_pq = output_dir / f"dca_benchmark_metrics{suffix}.parquet"
+            dca_df.write_parquet(dca_pq)
+            dca_df.write_csv(output_dir / f"dca_benchmark_metrics{suffix}.csv")
+            print(f"Saved: {dca_pq} ({len(dca_df)} records)", flush=True)
+
 
 def main() -> None:
     args = parse_args()
@@ -219,7 +317,7 @@ def main() -> None:
     output_dir = args.output_dir if args.output_dir.is_absolute() else repo_root / args.output_dir
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    match _resolve_classifiers(args.classifier_preset, args.predictors):
+    match _resolve_classifiers(args.classifier_preset, args.predictors, args.stage3c_dir, repo_root):
         case Failure(err):
             print(f"Classifier configuration error: {err}", file=sys.stderr)
             sys.exit(1)
@@ -229,6 +327,7 @@ def main() -> None:
     req_genes = collect_required_genes(classifiers)
     cohort_ids = [c.strip() for c in args.cohorts.split(",") if c.strip()]
     cohorts = _load_trimmed_cohorts(cohort_ids, req_genes, repo_root)
+    cohort_map = {c.cohort_id: c for c in cohorts}
 
     stratum_cfg = StratumFilterConfig(
         min_samples=args.min_samples,
@@ -242,13 +341,14 @@ def main() -> None:
 
     if args.eval_mode == "holdout":
         test_ids = [c.strip() for c in args.test_cohorts.split(",") if c.strip()]
-        test_cohorts: Maybe[Sequence[MultiOmicCohort]] = Some(
-            _load_trimmed_cohorts(test_ids, req_genes, repo_root)
-        )
+        loaded_tests = _load_trimmed_cohorts(test_ids, req_genes, repo_root)
+        test_map = {c.cohort_id: c for c in loaded_tests}
+        test_cohorts: Maybe[Sequence[MultiOmicCohort]] = Some(loaded_tests)
         holdout_cfg = BenchmarkConfig(
             mode=EvaluationMode.HOLDOUT,
             n_bootstrap=args.n_bootstrap,
             enable_combined_pools=args.enable_combined_pools,
+            common_sample_intersection=bool(args.common_sample_intersection),
         )
         match run_multi_stratum_benchmark(
             raw_cohorts=cohorts,
@@ -262,7 +362,14 @@ def main() -> None:
                 print(f"Holdout benchmark failed: {err}", file=sys.stderr)
                 sys.exit(1)
             case Success(suite):
-                _export_suite_bundle(suite, output_dir, suffix="_holdout")
+                _export_suite_bundle(
+                    suite,
+                    raw_cohort_map=test_map,
+                    output_dir=output_dir,
+                    suffix="_holdout",
+                    enable_combined_pools=bool(args.enable_combined_pools),
+                    include_survival_dca=bool(args.include_survival_dca),
+                )
         return
 
     if args.eval_mode in ("both", "loco"):
@@ -270,6 +377,7 @@ def main() -> None:
             mode=EvaluationMode.LOCO,
             n_bootstrap=args.n_bootstrap,
             enable_combined_pools=args.enable_combined_pools,
+            common_sample_intersection=bool(args.common_sample_intersection),
         )
         match run_multi_stratum_benchmark(
             raw_cohorts=cohorts,
@@ -282,7 +390,14 @@ def main() -> None:
                 print(f"LOCO benchmark failed: {err}", file=sys.stderr)
                 sys.exit(1)
             case Success(loco_suite):
-                _export_suite_bundle(loco_suite, output_dir, suffix="")
+                _export_suite_bundle(
+                    loco_suite,
+                    raw_cohort_map=cohort_map,
+                    output_dir=output_dir,
+                    suffix="",
+                    enable_combined_pools=bool(args.enable_combined_pools),
+                    include_survival_dca=bool(args.include_survival_dca),
+                )
 
     if args.eval_mode in ("both", "cv", "repeated_cv"):
         cv_cfg = BenchmarkConfig(
@@ -290,6 +405,7 @@ def main() -> None:
             n_bootstrap=args.n_bootstrap,
             cv_repeats=args.cv_repeats,
             enable_combined_pools=args.enable_combined_pools,
+            common_sample_intersection=bool(args.common_sample_intersection),
         )
         match run_multi_stratum_benchmark(
             raw_cohorts=cohorts,
@@ -302,7 +418,14 @@ def main() -> None:
                 print(f"Repeated CV benchmark failed: {err}", file=sys.stderr)
                 sys.exit(1)
             case Success(cv_suite):
-                _export_suite_bundle(cv_suite, output_dir, suffix="_cv")
+                _export_suite_bundle(
+                    cv_suite,
+                    raw_cohort_map=cohort_map,
+                    output_dir=output_dir,
+                    suffix="_cv",
+                    enable_combined_pools=bool(args.enable_combined_pools),
+                    include_survival_dca=False,
+                )
 
     print("\n=== Unified Benchmark Pipeline Finished Successfully ===", flush=True)
 

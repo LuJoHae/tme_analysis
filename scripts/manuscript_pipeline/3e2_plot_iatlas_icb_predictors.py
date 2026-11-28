@@ -230,7 +230,7 @@ def plot_baseline_figures(
         pred_pre_std = predictability_df.filter(
             (pl.col("time_stratum") == "Pre")
             & (pl.col("response_stratum") == "Standard")
-            & (pl.col("pooling_strategy").is_in(["cohort", "standardized"]))
+            & (pl.col("pooling_strategy").is_in(["cohort", "loco_standardized", "holdout_standardized", "standardized"]))
         )
         if not pred_pre_std.is_empty():
             _export_svg(
@@ -245,7 +245,7 @@ def plot_baseline_figures(
     pre_std_all_pools = results_df.filter(
         (pl.col("time_stratum") == "Pre")
         & (pl.col("response_stratum") == "Standard")
-        & (pl.col("pooling_strategy").is_in(["raw", "standardized"]))
+        & (pl.col("pooling_strategy").is_in(["raw", "loco_standardized", "holdout_standardized", "standardized"]))
     )
     if not pre_std_all_pools.is_empty():
         _export_svg(

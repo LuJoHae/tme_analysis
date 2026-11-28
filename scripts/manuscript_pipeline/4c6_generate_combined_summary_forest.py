@@ -115,7 +115,7 @@ def main() -> None:
     if not parquet_path.exists():
         match resolve_upstream_artifact(
             "iatlas_benchmark_metrics.parquet",
-            ("3e5_integrate_deconvolution_our", "3e4_update_texh_benchmark", "3e1_benchmark_iatlas_icb_predictors"),
+            ("3e5_integrate_deconvolution_our", "3e1_benchmark_iatlas_icb_predictors"),
             fallback_dirs=(Path("output/benchmarks/iatlas_roc_auc"),),
         ):
             case Some(found):
