@@ -44,13 +44,30 @@ PREDICTOR_DISPLAY_MAP: Final[Mapping[str, str]] = {
     "Jiang_Texh": "T cell Exhaustion (Jiang et al., 2018)",
     "Jiang_Texh_Inverted": "Inverted T cell Exhaustion (Jiang et al., 2018)",
     "Deconvolution_Inference_Our": "Deconvolution Inference (Our)",
+    "Deconvolution_Hybrid_RNA": "Deconvolution + RNA Hybrid (Our)",
     "Cohort_Optimized_Deconv": "Cohort-Optimized Deconvolution (Our Model, 2026)",
+    "Supervised_Ayers_GEP": "Supervised Ayers GEP (L2 Panel)",
+    "Supervised_Ayers_IFNG_6": "Supervised IFNG 6 (L2 Panel)",
+    "Supervised_CYT": "Supervised CYT (L2 Panel)",
+    "Supervised_Cristescu_GEP": "Supervised Merck GEP (L2 Panel)",
+    "Supervised_Fehrenbacher_Teff": "Supervised Teff (L2 Panel)",
+    "Supervised_Davoli_CIS": "Supervised CIS (L2 Panel)",
+    "Supervised_Messina_CKS": "Supervised 12 Chemokine (L2 Panel)",
+    "Supervised_Roh_IS": "Supervised Immune Score (L2 Panel)",
+    "Supervised_Wu_MIAS": "Supervised MIAS (L2 Panel)",
+    "Supervised_Huang_NRS": "Supervised NRS (L2 Panel)",
+    "Supervised_IPRES": "Supervised IPRES (L2 Panel)",
+    "Supervised_Nurmik_CAFs": "Supervised CAFs (L2 Panel)",
+    "Supervised_Jiang_CTLs": "Supervised CTLs (L2 Panel)",
+    "Supervised_TIDE_Panel": "Supervised TIDE Panel (L2 Panel)",
+    "Supervised_MCP_CD8": "Supervised CD8 T cells (L2 Panel)",
 }
 
 PREDICTOR_CATEGORY_MAP: Final[Mapping[str, str]] = {
     "MCP_CD8_T_cells": "Signature",
     "TIDE_Inverted": "Signature",
     "Deconvolution_Inference_Our": "Cell Deconvolution",
+    "Deconvolution_Hybrid_RNA": "Cell Deconvolution",
 }
 
 CANONICAL_CANCER_TYPE_MAP: Final[Mapping[str, str]] = {
@@ -75,18 +92,18 @@ CANONICAL_CANCER_TYPE_MAP: Final[Mapping[str, str]] = {
 }
 
 COHORT_METADATA_MAP: Final[Mapping[str, Mapping[str, object]]] = {
-    "Hugo-iAtlas": {"author": "Hugo et al.", "year": "2016", "cancer": "Melanoma", "n": 27},
-    "Riaz-iAtlas": {"author": "Riaz et al.", "year": "2017", "cancer": "Melanoma", "n": 98},
+    "Hugo-iAtlas": {"author": "Hugo et al.", "year": "2016", "cancer": "Melanoma", "n": 26},
+    "Riaz-iAtlas": {"author": "Riaz et al.", "year": "2017", "cancer": "Melanoma", "n": 49},
     "Liu-iAtlas": {"author": "Liu et al.", "year": "2019", "cancer": "Melanoma", "n": 122},
-    "Gide-iAtlas": {"author": "Gide et al.", "year": "2019", "cancer": "Melanoma", "n": 91},
+    "Gide-iAtlas": {"author": "Gide et al.", "year": "2019", "cancer": "Melanoma", "n": 73},
     "Rosenberg-iAtlas": {"author": "Rosenberg et al.", "year": "2016", "cancer": "Urothelial Bladder", "n": 298},
     "McDermott-iAtlas": {"author": "McDermott et al.", "year": "2018", "cancer": "Clear Cell Renal Cell Carcinoma", "n": 247},
-    "Padron-iAtlas": {"author": "Padron et al.", "year": "2022", "cancer": "Pancreatic Ductal", "n": 85},
+    "Padron-iAtlas": {"author": "Padron et al.", "year": "2022", "cancer": "Pancreatic Ductal", "n": 56},
     "Anders-iAtlas": {"author": "Anders et al.", "year": "2022", "cancer": "Triple Negative Breast", "n": 31},
     "Choueiri-iAtlas": {"author": "Choueiri et al.", "year": "2016", "cancer": "Clear Cell Renal Cell Carcinoma", "n": 16},
-    "Melanoma-Combined": {"prefix": "Combined", "cancer": "Melanoma", "n": 338},
+    "Melanoma-Combined": {"prefix": "Combined", "cancer": "Melanoma", "n": 270},
     "RenalCell-Combined": {"prefix": "Combined", "cancer": "Renal Cell Carcinoma", "n": 263},
-    "PanCancer-Combined": {"prefix": "Combined", "cancer": "Pan Cancer", "n": 1015},
+    "PanCancer-Combined": {"prefix": "Combined", "cancer": "Pan Cancer", "n": 918},
 }
 
 CANONICAL_CANCER_ORDER: Final[tuple[str, ...]] = (
@@ -214,7 +231,7 @@ def with_display_labels(
             .alias("predictor_display")
         )
 
-    # 2. Cohort display mapping
+    # 2. Cohort display mapping (uses per-(cohort, stratum) max n_samples to show exact stratum N without splitting multi-omic columns)
     if cohort_col in res.columns:
         has_cancer = cancer_type_col in res.columns
         has_n = n_samples_col in res.columns
@@ -223,14 +240,24 @@ def with_display_labels(
         if has_cancer:
             cols_to_select.append(cancer_type_col)
         if has_n:
-            cols_to_select.append(n_samples_col)
+            over_cols = [
+                c for c in (cohort_col, "time_stratum", "response_stratum") if c in res.columns
+            ]
+            res = res.with_columns(
+                pl.col(n_samples_col).max().over(over_cols).alias("_canonical_stratum_n")
+            )
+            cols_to_select.append("_canonical_stratum_n")
 
         def _map_cohort_cell(s: dict[str, object]) -> str:
             cid = str(s[cohort_col])
+            n_s = (
+                int(str(s["_canonical_stratum_n"]))
+                if has_n and s.get("_canonical_stratum_n") is not None
+                else None
+            )
             if cid in COHORT_METADATA_MAP:
-                return get_cohort_display_label(cid)
+                return get_cohort_display_label(cid, n_samples=n_s)
             ctype = str(s[cancer_type_col]) if has_cancer and s.get(cancer_type_col) else None
-            n_s = int(str(s[n_samples_col])) if has_n and s.get(n_samples_col) is not None else None
             return get_cohort_display_label(cid, ctype, n_s)
 
         if len(cols_to_select) == 1:
@@ -245,6 +272,8 @@ def with_display_labels(
                 .map_elements(_map_cohort_cell, return_dtype=pl.String)
                 .alias("cohort_display")
             )
+            if "_canonical_stratum_n" in res.columns:
+                res = res.drop("_canonical_stratum_n")
 
     # 3. Category display cleaning (remove underscores, title case, apply overrides)
     if "category" in res.columns:
@@ -311,7 +340,8 @@ def get_canonical_cohort_order(
         meta = COHORT_METADATA_MAP.get(cid, {})
 
         is_combined = (
-            row.get("pooling_strategy") in ("standardized", "loco_standardized", "cv_pooled")
+            row.get("pooling_strategy")
+            in ("standardized", "loco_standardized", "holdout_standardized", "cv_pooled")
             or cid.endswith("-Combined")
             or "prefix" in meta
             or "Combined" in label

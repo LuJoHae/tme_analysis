@@ -52,7 +52,12 @@ def create_cancer_group_track(
         ctype = str(row.get("cancer_type") or "")
         meta = COHORT_METADATA_MAP.get(cid, {})
 
-        if strat in ("standardized", "loco_standardized", "cv_pooled") or "Combined" in label or "Combined" in cid or "prefix" in meta:
+        if (
+            strat in ("standardized", "loco_standardized", "holdout_standardized", "cv_pooled")
+            or "Combined" in label
+            or "Combined" in cid
+            or "prefix" in meta
+        ):
             group = "Combined Pools"
         elif ctype:
             group = normalize_cancer_type(ctype)

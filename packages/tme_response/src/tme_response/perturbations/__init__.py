@@ -5,6 +5,7 @@ from __future__ import annotations
 from .engine import (
     compute_standard_cohort_predictors,
     run_cohort_perturbation_sweep,
+    run_loco_perturbation_benchmark,
 )
 from .expression import (
     apply_expression_jitter,
@@ -41,4 +42,5 @@ __all__ = [
     "compute_perturbation_resilience",
     "compute_standard_cohort_predictors",
     "run_cohort_perturbation_sweep",
+    "run_loco_perturbation_benchmark",
 ]

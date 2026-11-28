@@ -197,13 +197,20 @@ def create_pooling_comparison_chart(
     benchmark_df: pl.DataFrame,
     title: str = "Impact of Score Standardization on Pooled ROC-AUC",
 ) -> Result[alt.Chart, str]:
-    """Create a publication-grade grouped comparison chart evaluating raw vs standardized pooling."""
+    """Create a publication-grade grouped comparison chart evaluating raw vs training-standardized pooling."""
     try:
-        pool_df = benchmark_df.filter(
-            pl.col("pooling_strategy").is_in(["raw", "standardized"])
+        std_candidates = ("loco_standardized", "holdout_standardized", "standardized")
+        present_strats = (
+            set(benchmark_df["pooling_strategy"].cast(pl.String).to_list())
+            if "pooling_strategy" in benchmark_df.columns
+            else set()
         )
+        std_key = next((s for s in std_candidates if s in present_strats), "loco_standardized")
+        pool_df = benchmark_df.filter(pl.col("pooling_strategy").is_in(["raw", std_key]))
         if pool_df.is_empty():
-            return Failure("No pooled cohort records with pooling_strategy in ['raw', 'standardized'].")
+            return Failure(
+                f"No pooled cohort records with pooling_strategy in ['raw', '{std_key}']."
+            )
 
         # Enrich with human-readable display labels
         pool_enriched = with_display_labels(pool_df)
@@ -232,12 +239,12 @@ def create_pooling_comparison_chart(
                 title="Combined Cohort Pool",
                 axis=alt.Axis(labelAngle=0, titleFontSize=12, labelFontSize=11),
             ),
-            xOffset=alt.XOffset("pooling_strategy:N", sort=["raw", "standardized"]),
+            xOffset=alt.XOffset("pooling_strategy:N", sort=["raw", std_key]),
             color=alt.Color(
                 "pooling_strategy:N",
                 title="Pooling Strategy",
                 scale=alt.Scale(
-                    domain=["raw", "standardized"],
+                    domain=["raw", std_key],
                     range=["#8c96c6", "#2b8cbe"],
                 ),
                 legend=alt.Legend(titleFontSize=11, labelFontSize=10),

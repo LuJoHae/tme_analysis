@@ -128,10 +128,12 @@ def filter_stratum_by_mode(df: pl.DataFrame, mode: AggregationMode) -> pl.DataFr
         case AggregationMode.COHORT_MEAN:
             return base_pre_std.filter(pl.col("pooling_strategy") == "cohort")
         case AggregationMode.PANCANCER_POOL:
-            return base_pre_std.filter(
-                (pl.col("cohort_id") == "PanCancer-Combined")
-                & (pl.col("pooling_strategy") == "standardized")
-            )
+            pancan = base_pre_std.filter(pl.col("cohort_id") == "PanCancer-Combined")
+            for pref_strat in ("loco_standardized", "holdout_standardized", "cv_pooled", "standardized"):
+                cand = pancan.filter(pl.col("pooling_strategy") == pref_strat)
+                if not cand.is_empty():
+                    return cand
+            return pancan.head(0)
         case _ as unreachable:
             assert_never(unreachable)
 
