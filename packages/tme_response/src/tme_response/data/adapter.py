@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Mapping
 import numpy as np
+import numpy.typing as npt
 import polars as pl
 from returns.maybe import Maybe, Nothing, Some
 from returns.result import Failure, Result, Success
@@ -16,6 +18,95 @@ from tme_datasets.registry import get_dataset_spec, resolve_dataset_id
 from ..schemas import MultiOmicCohort
 from .filters import filter_baseline_samples
 from .genomics import parse_cna_file, parse_maf_mutations
+
+
+def linearize_samplewise_tpm(
+    raw_mat: npt.NDArray[np.float64],
+    uns_meta: Mapping[str, object],
+) -> npt.NDArray[np.float64]:
+    """Convert log-normalized expression to strictly per-sample linear TPM (10^6 row sum, zero peer leakage)."""
+    if raw_mat.size == 0:
+        return np.asarray(raw_mat, dtype=np.float64)
+
+    clean = np.nan_to_num(np.asarray(raw_mat, dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0)
+    norm_obj = uns_meta.get("normalization")
+    norm_scale = (
+        str(norm_obj.get("scale", "")).lower()
+        if isinstance(norm_obj, Mapping)
+        else ""
+    )
+    norm_method = str(uns_meta.get("normalization_method", "")).lower()
+    expr_type = str(uns_meta.get("expression_type", "")).lower()
+
+    meta_says_log = ("log" in norm_scale) or ("log" in norm_method) or ("log" in expr_type)
+    meta_says_linear = norm_scale in {"linear", "raw_counts"} or norm_method in {
+        "tpm",
+        "fpkm",
+        "rpkm",
+        "cpm",
+        "raw_counts",
+    }
+    max_val = float(np.max(clean))
+    min_val = float(np.min(clean))
+    is_log_scale = meta_says_log or (
+        not meta_says_linear and clean.shape[1] >= 200 and max_val < 40.0 and min_val >= -1e-6
+    )
+
+    is_natural_log = (
+        is_log_scale
+        and ("log2" not in norm_scale)
+        and ("log2" not in norm_method)
+        and any(tok in f"{norm_scale} {norm_method}" for tok in ("log1p", "ln"))
+    )
+    lin_mat = (
+        np.maximum(np.expm1(np.clip(clean, 0.0, 22.0)), 0.0)
+        if is_natural_log
+        else (
+            np.maximum(np.exp2(np.clip(clean, 0.0, 32.0)) - 1.0, 0.0)
+            if is_log_scale
+            else np.maximum(clean, 0.0)
+        )
+    )
+
+    if is_log_scale or norm_method in {"upper_quartile_counts", "fpkm", "rpkm", "cpm", "raw_counts"}:
+        row_sums = np.sum(lin_mat, axis=1, keepdims=True)
+        return np.asarray(
+            np.where(row_sums > 1e-12, (lin_mat / np.maximum(row_sums, 1e-12)) * 1e6, 0.0),
+            dtype=np.float64,
+        )
+    return np.asarray(lin_mat, dtype=np.float64)
+
+
+def _extract_obs_tmb_fallback(
+    clinical_df: pl.DataFrame,
+    sample_names: tuple[str, ...],
+) -> Maybe[pl.DataFrame]:
+    """Extract sample-level TMB from harmonized clinical `.obs` columns when raw MAF files are absent."""
+    lower_map = {c.lower(): c for c in clinical_df.columns}
+    cand_col = next(
+        (
+            lower_map[k]
+            for k in ("tmb_per_mb", "tmb_nonsynonymous", "tmb")
+            if k in lower_map
+        ),
+        "",
+    )
+    if not cand_col or "sample_id" not in clinical_df.columns:
+        return Nothing
+
+    parsed = (
+        clinical_df.select([
+            pl.col("sample_id").cast(pl.String),
+            pl.col(cand_col).cast(pl.Float64, strict=False).alias("tmb_per_mb"),
+        ])
+        .filter(
+            pl.col("sample_id").is_in(list(sample_names))
+            & pl.col("tmb_per_mb").is_not_null()
+            & pl.col("tmb_per_mb").is_finite()
+        )
+        .unique(subset=["sample_id"], maintain_order=True)
+    )
+    return Nothing if parsed.is_empty() else Some(parsed)
 
 
 def load_multi_omic_cohort(
@@ -41,16 +132,18 @@ def load_multi_omic_cohort(
         case Success(raw_adata):
             pass
 
-    # 2. Harmonize clinical observations
-    match harmonize_obs_metadata(raw_adata.obs):
+    # 2. Harmonize clinical observations (inject sample_id prior to harmonization so patient_id fallback works)
+    obs_with_sid = pl.from_pandas(raw_adata.obs).with_columns(
+        pl.Series("sample_id", [str(x) for x in raw_adata.obs_names])
+    )
+    match harmonize_obs_metadata(obs_with_sid):
         case Failure(err):
             return Failure(f"Failed to harmonize metadata for '{cohort_id}': {err}")
         case Success(harmonized_obs):
             pass
 
-    harmonized_obs = harmonized_obs.with_columns(
-        pl.Series("sample_id", [str(x) for x in raw_adata.obs_names])
-    )
+    if "patient_id" not in harmonized_obs.columns:
+        harmonized_obs = harmonized_obs.with_columns(pl.col("sample_id").alias("patient_id"))
 
     # 3. Filter baseline if requested
     if filter_baseline:
@@ -71,28 +164,53 @@ def load_multi_omic_cohort(
     if not sample_indices:
         return Failure(f"No matching samples after filtering for cohort {cohort_id}")
 
-    # 4. Extract expression matrix (samples x genes)
+    # 4. Extract expression matrix (samples x genes), linearize per-sample to 10^6 TPM, and sum duplicate HGNC symbols
     sample_names = tuple(str(raw_adata.obs_names[i]) for i in sample_indices)
 
-    # Prefer gene_name or hugo_symbol or original_id over Ensembl IDs so signatures (CYT, GEP, etc.) work seamlessly
     symbol_col = next(
         (c for c in ("gene_name", "hugo_symbol", "original_id") if c in raw_adata.var.columns),
         None,
     )
-    if symbol_col:
-        gene_names = tuple(str(g) for g in raw_adata.var[symbol_col])
-    else:
-        gene_names = tuple(str(g) for g in raw_adata.var_names)
+    raw_genes = (
+        tuple(str(g).strip() for g in raw_adata.var[symbol_col])
+        if symbol_col
+        else tuple(str(g).strip() for g in raw_adata.var_names)
+    )
 
     X_sub = raw_adata.X[sample_indices, :]
-    X_dense = X_sub.toarray() if hasattr(X_sub, "toarray") else np.asarray(X_sub)
+    X_dense = X_sub.toarray() if hasattr(X_sub, "toarray") else np.asarray(X_sub, dtype=np.float64)
+    uns_map: Mapping[str, object] = raw_adata.uns if isinstance(raw_adata.uns, Mapping) else {}
+    X_tpm = linearize_samplewise_tpm(np.asarray(X_dense, dtype=np.float64), uns_map)
 
-    # Construct expression Polars DataFrame
-    expr_dict: dict[str, list[object]] = {"sample_id": list(sample_names)}
-    for g_idx, g_name in enumerate(gene_names):
-        expr_dict[g_name] = [float(v) for v in X_dense[:, g_idx]]
+    unique_genes: list[str] = []
+    gene_to_u_idx: dict[str, int] = {}
+    col_src_indices: list[int] = []
+    col_dst_indices: list[int] = []
+    for g_idx, g_name in enumerate(raw_genes):
+        if not g_name or g_name.lower() in {"nan", "none", "<na>"}:
+            continue
+        if g_name not in gene_to_u_idx:
+            gene_to_u_idx[g_name] = len(unique_genes)
+            unique_genes.append(g_name)
+        col_src_indices.append(g_idx)
+        col_dst_indices.append(gene_to_u_idx[g_name])
 
-    expr_df = pl.DataFrame(expr_dict)
+    if len(unique_genes) == len(raw_genes):
+        dedup_tpm = X_tpm
+        final_genes = list(raw_genes)
+    else:
+        dedup_tpm = np.zeros((len(sample_names), len(unique_genes)), dtype=np.float64)
+        np.add.at(
+            dedup_tpm.T,
+            np.asarray(col_dst_indices, dtype=np.intp),
+            X_tpm[:, col_src_indices].T,
+        )
+        final_genes = unique_genes
+
+    expr_schema_cols: dict[str, object] = {"sample_id": list(sample_names)}
+    for u_idx, u_name in enumerate(final_genes):
+        expr_schema_cols[u_name] = dedup_tpm[:, u_idx]
+    expr_df = pl.DataFrame(expr_schema_cols)
 
     # Cast any categorical columns in filtered_clinical to String to prevent concatenation errors
     filtered_clinical = filtered_clinical.with_columns([
@@ -101,25 +219,24 @@ def load_multi_omic_cohort(
         if dtype == pl.Categorical
     ])
 
-
-    # 5. Extract genomic data from raw download cache if present
+    # 5. Extract genomic data from raw download cache if present, with .obs TMB fallback
     raw_dir = get_raw_dataset_dir(canonical_id, repo_root=root)
     tmb_scores: Maybe[pl.DataFrame] = Nothing
     driver_mutations: Maybe[pl.DataFrame] = Nothing
     cna_scores: Maybe[pl.DataFrame] = Nothing
 
     if raw_dir.is_dir():
-        # Look for mutation files (data_mutations.txt, *.maf)
         mut_files = list(raw_dir.rglob("data_mutations.txt")) + list(raw_dir.rglob("*.maf"))
         if mut_files:
             match parse_maf_mutations(mut_files[0]):
                 case Success((tmb_df, drv_df)):
-                    tmb_scores = Some(tmb_df.filter(pl.col("sample_id").is_in(list(sample_names))))
+                    tmb_sub = tmb_df.filter(pl.col("sample_id").is_in(list(sample_names)))
+                    if not tmb_sub.is_empty():
+                        tmb_scores = Some(tmb_sub)
                     driver_mutations = Some(drv_df.filter(pl.col("sample_id").is_in(list(sample_names))))
                 case Failure(_):
                     pass
 
-        # Look for CNA files
         cna_files = list(raw_dir.rglob("data_cna.txt")) + list(raw_dir.rglob("data_linear_cna.txt"))
         if cna_files:
             match parse_cna_file(cna_files[0]):
@@ -127,6 +244,9 @@ def load_multi_omic_cohort(
                     cna_scores = Some(cna_df.filter(pl.col("sample_id").is_in(list(sample_names))))
                 case Failure(_):
                     pass
+
+    if tmb_scores == Nothing:
+        tmb_scores = _extract_obs_tmb_fallback(filtered_clinical, sample_names)
 
     # Resolve cancer type from spec
     spec_res = get_dataset_spec(cohort_id)

@@ -1,6 +1,6 @@
 """Data loaders, adapters, and genomic extractors for tme_response."""
 
-from .adapter import load_multi_omic_cohort
+from .adapter import linearize_samplewise_tpm, load_multi_omic_cohort
 from .filters import (
     StratumFilterConfig,
     concat_cohorts_with_prefix,
@@ -16,6 +16,7 @@ __all__ = [
     "concat_cohorts_with_prefix",
     "filter_baseline_samples",
     "generate_combinatorial_strata",
+    "linearize_samplewise_tpm",
     "load_multi_omic_cohort",
     "parse_cna_file",
     "parse_maf_mutations",

@@ -150,6 +150,50 @@ class FittedSignatureReference(BaseModel):
     ap_gating_floors: Mapping[str, float] = {}
 
 
+def extract_sample_to_patient_map(cohort: MultiOmicCohort) -> dict[str, str]:
+    """Map each `sample_id` in `cohort` to a globally canonical `cohort_id::patient_id` key."""
+    clin = cohort.clinical_annotations
+    cols = set(clin.columns)
+    has_src_coh = "_source_cohort" in cols
+    pat_col = (
+        "_source_patient_id"
+        if "_source_patient_id" in cols
+        else ("patient_id" if "patient_id" in cols else "")
+    )
+
+    select_cols = ["sample_id"]
+    if has_src_coh:
+        select_cols.append("_source_cohort")
+    if pat_col:
+        select_cols.append(pat_col)
+
+    lookup: dict[str, str] = {}
+    if "sample_id" in cols and not clin.is_empty():
+        for row in clin.select(select_cols).iter_rows(named=True):
+            sid = str(row["sample_id"])
+            src_c = str(row["_source_cohort"]) if has_src_coh and row.get("_source_cohort") else cohort.cohort_id
+            clean_sid = sid.removeprefix(f"{src_c}::")
+            raw_p = str(row[pat_col]).strip() if pat_col and row.get(pat_col) is not None else ""
+            clean_p = raw_p.removeprefix(f"{src_c}::")
+            final_p = (
+                clean_sid
+                if not clean_p or clean_p.lower() in {"nan", "none", "na", "null"}
+                else clean_p
+            )
+            lookup[sid] = f"{src_c}::{final_p}"
+
+    for sid in cohort.sample_ids:
+        if sid not in lookup:
+            clean_s = sid.removeprefix(f"{cohort.cohort_id}::")
+            lookup[sid] = f"{cohort.cohort_id}::{clean_s}"
+    return lookup
+
+
+def extract_canonical_patient_keys(cohort: MultiOmicCohort) -> frozenset[str]:
+    """Return globally unique `cohort_id::patient_id` identifiers across all samples in `cohort`."""
+    return frozenset(extract_sample_to_patient_map(cohort).values())
+
+
 def slice_cohort_to_samples(
     cohort: MultiOmicCohort,
     sample_ids: Sequence[str],

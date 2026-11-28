@@ -21,30 +21,70 @@ class StratumFilterConfig(BaseModel):
     selected_strata: Maybe[tuple[str, ...]] = Nothing
 
 
+def _deduplicate_single_biopsy_per_patient(clinical_df: pl.DataFrame) -> pl.DataFrame:
+    """Retain at most one biopsy per patient deterministically when `patient_id` is present."""
+    if "patient_id" not in clinical_df.columns or clinical_df.is_empty():
+        return clinical_df
+    dedup_key = (
+        pl.format("{}::{}", pl.col("_source_cohort"), pl.col("patient_id"))
+        if "_source_cohort" in clinical_df.columns
+        else pl.col("patient_id").cast(pl.String)
+    )
+    return (
+        clinical_df.with_columns(dedup_key.alias("_pat_dedup_key"))
+        .unique(subset=["_pat_dedup_key"], maintain_order=True)
+        .drop("_pat_dedup_key")
+    )
+
+
 def filter_baseline_samples(
     clinical_df: pl.DataFrame,
     allow_unknown_timepoint: bool = True,
 ) -> Result[pl.DataFrame, str]:
-    """Filter clinical annotations to keep only pre-treatment samples with known response."""
+    """Filter clinical annotations to keep one pre-treatment sample per patient with known response."""
     try:
         required_cols = {"sample_id", "response_binary"}
         missing = required_cols - set(clinical_df.columns)
         if missing:
             return Failure(f"Missing required columns in clinical annotations: {missing}")
 
+        has_tp = "biopsy_timepoint" in clinical_df.columns
+        has_explicit_tp = (
+            bool(
+                clinical_df["biopsy_timepoint"]
+                .cast(pl.String)
+                .is_in([
+                    BiopsyTimepoint.PRE.value,
+                    BiopsyTimepoint.ON_TREATMENT.value,
+                    BiopsyTimepoint.POST.value,
+                ])
+                .any()
+            )
+            if has_tp and not clinical_df.is_empty()
+            else False
+        )
+
         allowed_timepoints = [BiopsyTimepoint.PRE.value]
-        if allow_unknown_timepoint:
+        if allow_unknown_timepoint and not has_explicit_tp:
             allowed_timepoints.append(BiopsyTimepoint.UNKNOWN.value)
 
-        has_tp = "biopsy_timepoint" in clinical_df.columns
-        filtered = clinical_df.filter(
+        filtered_raw = clinical_df.filter(
             pl.col("response_binary").is_not_null()
+            & pl.col("response_binary").cast(pl.Float64).is_finite()
             & (
-                pl.col("biopsy_timepoint").is_in(allowed_timepoints)
+                (
+                    pl.col("biopsy_timepoint").is_in(allowed_timepoints)
+                    | (
+                        pl.col("biopsy_timepoint").is_null()
+                        if (allow_unknown_timepoint and not has_explicit_tp)
+                        else pl.lit(False)
+                    )
+                )
                 if has_tp
                 else pl.lit(True)
             )
         )
+        filtered = _deduplicate_single_biopsy_per_patient(filtered_raw)
 
         return (
             Failure("No baseline pre-treatment samples with valid response were found.")
@@ -66,15 +106,32 @@ def generate_combinatorial_strata(
 
     has_tp = "biopsy_timepoint" in clinical_df.columns
     has_recist = "response_recist" in clinical_df.columns
+    has_explicit_tp = (
+        bool(
+            clinical_df["biopsy_timepoint"]
+            .cast(pl.String)
+            .is_in(["Pre", "On-Treatment", "Post"])
+            .any()
+        )
+        if has_tp and not clinical_df.is_empty()
+        else False
+    )
 
     time_filters = {
         "Pre": (
-            (pl.col("biopsy_timepoint").is_in(["Pre", "Unknown"]) | pl.col("biopsy_timepoint").is_null())
+            (
+                pl.col("biopsy_timepoint") == "Pre"
+                if has_explicit_tp
+                else (
+                    pl.col("biopsy_timepoint").is_in(["Pre", "Unknown"])
+                    | pl.col("biopsy_timepoint").is_null()
+                )
+            )
             if has_tp
             else pl.lit(True)
         ),
         "On": (
-            pl.col("biopsy_timepoint") == "On-Treatment"
+            pl.col("biopsy_timepoint").is_in(["On-Treatment", "Post"])
             if has_tp
             else pl.lit(False)
         ),
@@ -100,6 +157,9 @@ def generate_combinatorial_strata(
             sub = clinical_df.filter(t_cond & r_cond)
             if sub.is_empty():
                 continue
+
+            if t_name in ("Pre", "On"):
+                sub = _deduplicate_single_biopsy_per_patient(sub)
 
             if r_name == "Extreme" and has_recist:
                 sub = sub.with_columns(
@@ -179,12 +239,19 @@ def concat_cohorts_with_prefix(
                 pl.concat_str([pl.lit(pfx), pl.col("sample_id")]).alias("sample_id")
             )
         )
+        raw_pat_expr = (
+            pl.col("patient_id").cast(pl.String)
+            if "patient_id" in c.clinical_annotations.columns
+            else pl.col("sample_id").cast(pl.String)
+        )
         clin_clean = c.clinical_annotations.with_columns([
             pl.col(col).cast(pl.String)
             for col, dt in zip(c.clinical_annotations.columns, c.clinical_annotations.dtypes)
             if dt in (pl.Categorical, pl.Object)
         ]).with_columns(
             pl.concat_str([pl.lit(pfx), pl.col("sample_id")]).alias("sample_id"),
+            pl.concat_str([pl.lit(pfx), raw_pat_expr]).alias("patient_id"),
+            raw_pat_expr.alias("_source_patient_id"),
             pl.lit(c.cohort_id).alias("_source_cohort"),
             pl.lit(c.cancer_type).alias("_source_cancer_type"),
         )
@@ -255,13 +322,19 @@ def split_prefixed_cohort_by_source(cohort: MultiOmicCohort) -> tuple[MultiOmicC
         def _strip_sid_col(df: pl.DataFrame, expr: pl.Expr = strip_expr) -> pl.DataFrame:
             return df.with_columns(expr.alias("sample_id"))
 
+        clean_clin_part = sub_clin.with_columns(strip_expr.alias("sample_id"))
+        if "patient_id" in clean_clin_part.columns:
+            clean_clin_part = clean_clin_part.with_columns(
+                pl.col("patient_id").cast(pl.String).str.replace(f"^{pfx}", "").alias("patient_id")
+            )
+
         parts.append(
             MultiOmicCohort(
                 cohort_id=str(src_cid),
                 cancer_type=src_cancer,
                 sample_ids=clean_sids,
                 expression_tpm=sliced.expression_tpm.with_columns(strip_expr.alias("sample_id")),
-                clinical_annotations=sub_clin.with_columns(strip_expr.alias("sample_id")),
+                clinical_annotations=clean_clin_part,
                 tmb_scores=sliced.tmb_scores.map(_strip_sid_col),
                 driver_mutations=sliced.driver_mutations.map(_strip_sid_col),
                 cna_scores=sliced.cna_scores.map(_strip_sid_col),
