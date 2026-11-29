@@ -4,6 +4,8 @@
 .aiignore
 jupyter/*
 !jupyter/script_3e_guide.ipynb
+!jupyter/01_benchmark_pipeline_under_the_hood.ipynb
+!jupyter/02_add_custom_classifier_tutorial.ipynb
 /data/
 .make-sentinels/
 output/
