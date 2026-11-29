@@ -1,14 +1,29 @@
 {
-  "ssh-guard": {
-    "enabled": true,
+  "worktree-isolation-and-branch-badge": {
     "PreToolUse": [
+      {
+        "matcher": "invoke_subagent|swarm",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "./.agents/hooks/enforce-worktree.py"
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "./.agents/hooks/show-branch.py"
+      }
+    ],
+    "PostToolUse": [
       {
         "matcher": "run_command",
         "hooks": [
           {
             "type": "command",
-            "command": "sh -c 'test -f scripts/ssh_gate.py && exec python3 scripts/ssh_gate.py || exec python3 .agents/scripts/ssh_gate.py'",
-            "timeout": 15
+            "command": "./.agents/hooks/sync-branch-title.py"
           }
         ]
       }
