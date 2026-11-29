@@ -70,6 +70,39 @@ PREDICTOR_CATEGORY_MAP: Final[Mapping[str, str]] = {
     "TIDE_Inverted": "Signature",
     "Deconvolution_Inference_Our": "Cell Deconvolution",
     "Deconvolution_Hybrid_RNA": "Cell Deconvolution",
+    "ElasticNet_Deconvolution_Meta42": "Cell Deconvolution",
+    "RF_Deconvolution_Meta42": "Cell Deconvolution",
+}
+
+PANEL_SHORT_DISPLAY_MAP: Final[Mapping[str, str]] = {
+    "Simple_RNA_Panel": "Simple RNA Markers",
+    "Simple_MultiOmic_Panel": "Simple RNA + TMB",
+    "Ayers_GEP": "Ayers GEP",
+    "Cristescu_GEP": "Merck GEP",
+    "Davoli_CIS": "CIS",
+    "Fehrenbacher_Teff": "Teff",
+    "Ayers_IFNG_6": "IFNG 6",
+    "Jiang_CTLs": "CTLs",
+    "Messina_CKS": "12 Chemokine",
+    "Wu_MIAS": "MIAS",
+    "Roh_IS": "Immune Score",
+    "Huang_NRS": "NRS",
+    "IPRES": "IPRES",
+    "Nurmik_CAFs": "CAFs",
+    "TIDE_Panel": "TIDE Panel",
+    "MCP_Lineages": "MCP Lineages",
+    "Ayers_GEP_TMB": "GEP + TMB",
+    "CYT": "CYT",
+    "CD8_Duo": "CD8 Duo",
+    "Freeman_PGM": "PGM",
+    "GeneBio_TargetComposite": "Target Composite",
+    "IMPRES": "IMPRES",
+    "Jiang_TAMs": "TAMs",
+    "Jiang_Texh": "T cell Exhaustion",
+    "Kong_NetBio_PD1": "NetBio PD1",
+    "CXCL9_TMB": "CXCL9 + TMB",
+    "CXCL9_AP_Gated": "CXCL9 AP Gated",
+    "Deconvolution_Meta42": "Deconvolution Meta42",
 }
 
 CANONICAL_CANCER_TYPE_MAP: Final[Mapping[str, str]] = {
@@ -138,6 +171,17 @@ def get_predictor_display_label(raw_name: str) -> str:
     """Return a human-readable predictor name with publication citation and zero underscores."""
     if raw_name in PREDICTOR_DISPLAY_MAP:
         return PREDICTOR_DISPLAY_MAP[raw_name]
+
+    for pfx, family_lbl, tag_lbl in (
+        ("Supervised_", "Supervised", "L2 Panel"),
+        ("ElasticNet_", "ElasticNet", "L1/L2 Panel"),
+        ("RF_", "Random Forest", "RF Panel"),
+    ):
+        if raw_name.startswith(pfx):
+            stem = raw_name.removeprefix(pfx)
+            short_name = PANEL_SHORT_DISPLAY_MAP.get(stem, stem.replace("_", " ").strip())
+            return f"{family_lbl} {short_name} ({tag_lbl})"
+
     # Fallback: clean underscores
     cleaned = raw_name.replace("_", " ").strip()
     return cleaned
