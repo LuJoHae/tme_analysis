@@ -139,8 +139,18 @@ def resolve_classifier_selection(
     cleaned_targets = tuple(dict.fromkeys(n.strip() for n in target_names if n.strip()))
 
     if cleaned_targets:
+        catalog: tuple[BiomarkerClassifier, ...] = (
+            *build_full_classifier_catalog(deconv_resources),
+            *extra_classifiers,
+        )
+        known_ids = frozenset(c.predictor_name for c in catalog) | {
+            DECONV_PREDICTOR_ID,
+            DECONV_HYBRID_PREDICTOR_ID,
+            ELASTICNET_DECONV_ID,
+            RF_DECONV_ID,
+        }
         expanded_targets = (
-            expand_with_weighted_variant_names(cleaned_targets)
+            expand_with_weighted_variant_names(cleaned_targets, known_predictor_names=known_ids)
             if include_weighted_variants
             else cleaned_targets
         )
@@ -155,11 +165,6 @@ def resolve_classifier_selection(
             return Failure(
                 f"Classifier(s) {needs_deconv} require Stage 3b/3c Meta42 DeconvClassifierResources."
             )
-
-        catalog: tuple[BiomarkerClassifier, ...] = (
-            *build_full_classifier_catalog(deconv_resources),
-            *extra_classifiers,
-        )
         ordered_names = (
             (*expanded_targets, *(c for c in DEFAULT_SIMPLE_COMPETITORS if c not in expanded_targets))
             if include_simple_competitors

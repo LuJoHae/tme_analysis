@@ -454,18 +454,26 @@ def extract_panel_design_matrix(
 
         case "rna_ap_mutations":
             match cohort.driver_mutations:
-                case Some(drv_df) if not drv_df.is_empty():
+                case Some(drv_df):
                     sids = expr_df["sample_id"].to_list()
                     g_mat = np.nan_to_num(
                         np.log2(np.clip(expr_df.select(list(dedup)).to_numpy().astype(np.float64), 0.0, None) + 1.0),
                         nan=0.0,
                     )
-                    inact_sub = drv_df.filter(
-                        pl.col("gene").is_in(list(AP_GATING_GENES)) & (pl.col("is_inactivating") == True)
+                    inact_sub = (
+                        drv_df.filter(
+                            pl.col("gene").is_in(list(AP_GATING_GENES)) & (pl.col("is_inactivating") == True)
+                        )
+                        if not drv_df.is_empty() and {"gene", "is_inactivating", "sample_id"}.issubset(set(drv_df.columns))
+                        else pl.DataFrame({"sample_id": [], "gene": []})
                     )
                     mut_cols_list: list[npt.NDArray[np.float64]] = []
                     for ap_gene in AP_GATING_GENES:
-                        s_mut = set(inact_sub.filter(pl.col("gene") == ap_gene)["sample_id"].to_list())
+                        s_mut = (
+                            set(inact_sub.filter(pl.col("gene") == ap_gene)["sample_id"].to_list())
+                            if not inact_sub.is_empty()
+                            else set()
+                        )
                         mut_cols_list.append(
                             np.asarray([1.0 if sid in s_mut else 0.0 for sid in sids], dtype=np.float64)
                         )
@@ -1254,8 +1262,11 @@ def build_rf_panel_classifiers(
     ).value_or(panels)
 
 
-def expand_with_weighted_variant_names(target_names: Sequence[str]) -> tuple[str, ...]:
-    """Expand each requested biomarker ID with its matching `(Supervised_*, ElasticNet_*, RF_*)` variants."""
+def expand_with_weighted_variant_names(
+    target_names: Sequence[str],
+    known_predictor_names: frozenset[str] = frozenset(),
+) -> tuple[str, ...]:
+    """Expand each requested biomarker or panel ID with its matching `(Supervised_*, ElasticNet_*, RF_*)` variants."""
     expanded: list[str] = []
 
     def _add(name: str) -> None:
@@ -1272,7 +1283,6 @@ def expand_with_weighted_variant_names(target_names: Sequence[str]) -> tuple[str
         clean = raw.strip()
         if not clean:
             continue
-        _add(clean)
 
         if clean in (DECONV_PREDICTOR_ID, ELASTICNET_DECONV_ID, RF_DECONV_ID):
             _add(DECONV_PREDICTOR_ID)
@@ -1280,7 +1290,6 @@ def expand_with_weighted_variant_names(target_names: Sequence[str]) -> tuple[str
             _add(RF_DECONV_ID)
             continue
 
-        # Strip learner prefix if user passed e.g. Supervised_Ayers_GEP or ElasticNet_CYT
         stripped = (
             clean.removeprefix("Supervised_")
             .removeprefix("ElasticNet_")
@@ -1292,10 +1301,19 @@ def expand_with_weighted_variant_names(target_names: Sequence[str]) -> tuple[str
         if stripped in panel_by_id and panel_by_id[stripped] not in matched_panels:
             matched_panels.append(panel_by_id[stripped])
 
+        # Only add `clean` directly if it is a concrete predictor (not a bare panel_id like 'Simple_MultiOmic_Panel')
+        is_bare_panel_only = (clean in panel_by_id) and (
+            (bool(known_predictor_names) and clean not in known_predictor_names)
+            or clean not in panels_by_base
+        )
+        if not is_bare_panel_only:
+            _add(clean)
+
         for mp in matched_panels:
             for base_n in mp.base_predictor_names:
-                if base_n not in ("Simple_RNA_Panel",):
-                    _add(base_n)
+                if (not known_predictor_names) or (base_n in known_predictor_names):
+                    if base_n != "Simple_RNA_Panel":
+                        _add(base_n)
             _add(f"Supervised_{mp.panel_id}")
             _add(f"ElasticNet_{mp.panel_id}")
             _add(f"RF_{mp.panel_id}")
