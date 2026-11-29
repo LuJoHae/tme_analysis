@@ -70,8 +70,19 @@ GENOMIC_MUTATION_PREDICTORS: Final[frozenset[str]] = frozenset({
     "TMB_Genomic",
     "Composite_Gene_CXCL9_TMB",
     "Composite_Ayers_GEP_TMB",
-    "Supervised_Ayers_GEP_TMB",
     "Gene_CXCL9_AP_Gated",
+    "Supervised_Ayers_GEP_TMB",
+    "ElasticNet_Ayers_GEP_TMB",
+    "RF_Ayers_GEP_TMB",
+    "Supervised_CXCL9_TMB",
+    "ElasticNet_CXCL9_TMB",
+    "RF_CXCL9_TMB",
+    "Supervised_CXCL9_AP_Gated",
+    "ElasticNet_CXCL9_AP_Gated",
+    "RF_CXCL9_AP_Gated",
+    "Supervised_Simple_MultiOmic_Panel",
+    "ElasticNet_Simple_MultiOmic_Panel",
+    "RF_Simple_MultiOmic_Panel",
 })
 
 PERTURBATION_TYPES: Final[tuple[str, ...]] = ("jitter", "dropout", "dilution", "label_noise")

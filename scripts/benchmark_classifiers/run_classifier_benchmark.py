@@ -38,6 +38,8 @@ from tme_response import (
     DEFAULT_IATLAS_COHORTS,
     DEFAULT_IATLAS_COMBINED_POOLS,
     DEFAULT_SIMPLE_COMPETITORS,
+    ELASTICNET_DECONV_ID,
+    RF_DECONV_ID,
     BenchmarkConfig,
     BenchmarkSuiteOutput,
     BiomarkerClassifier,
@@ -46,16 +48,13 @@ from tme_response import (
     EvaluationMode,
     MultiOmicCohort,
     StratumFilterConfig,
-    build_comparator_classifiers,
-    build_supervised_panel_classifiers,
+    build_full_classifier_catalog,
     collect_required_genes,
     compute_perturbation_resilience,
     evaluate_oof_survival_and_dca,
     get_predictor_display_label,
     load_consensus_meta42_resources,
     load_multi_omic_cohort,
-    make_consensus_meta42_classifier,
-    make_consensus_meta42_hybrid_classifier,
     resolve_classifier_selection,
     run_loco_perturbation_benchmark,
     run_multi_stratum_benchmark,
@@ -68,9 +67,15 @@ CliEvalMode = Literal["both", "loco", "repeated_cv", "holdout"]
 CliPresetOption = Literal[
     "auto",
     "simple_competitors",
+    "simple_with_weighted",
     "comparators",
     "supervised_panels",
     "comparators_and_supervised",
+    "l2_panels",
+    "elasticnet_panels",
+    "rf_panels",
+    "all_weighted",
+    "paired_weighted",
     "all_32",
     "all_47",
 ]
@@ -84,6 +89,7 @@ class RunBenchmarkCliConfig(BaseModel):
     preset: CliPresetOption = "auto"
     target_classifiers: tuple[str, ...] = ()
     vs_simple: bool = False
+    include_weighted_variants: bool = False
     eval_mode: CliEvalMode = "both"
     cohort_ids: tuple[str, ...] = DEFAULT_IATLAS_COHORTS
     test_cohort_ids: tuple[str, ...] = ()
@@ -141,26 +147,27 @@ def load_optional_deconv_resources(
     )
 
 
+def _infer_weight_learner(predictor_name: str) -> str:
+    if predictor_name.startswith("ElasticNet_"):
+        return "elasticnet"
+    if predictor_name.startswith("RF_"):
+        return "random_forest"
+    if predictor_name.startswith("Supervised_") or predictor_name in (DECONV_PREDICTOR_ID, DECONV_HYBRID_PREDICTOR_ID):
+        return "l2_ridge"
+    return "fixed"
+
+
 def build_catalog_dataframe(
     deconv_resources: Maybe[DeconvClassifierResources] = Nothing,
 ) -> pl.DataFrame:
     """Build an inspectable Polars DataFrame listing all available classifiers and metadata."""
-    deconv_clfs: tuple[BiomarkerClassifier, ...] = deconv_resources.map(
-        lambda res: (
-            make_consensus_meta42_classifier(res),
-            make_consensus_meta42_hybrid_classifier(res),
-        )
-    ).value_or(())
-    all_clfs: tuple[BiomarkerClassifier, ...] = (
-        *build_comparator_classifiers(),
-        *build_supervised_panel_classifiers(),
-        *deconv_clfs,
-    )
+    all_clfs = build_full_classifier_catalog(deconv_resources)
     simple_set = frozenset(DEFAULT_SIMPLE_COMPETITORS)
     rows = [
         {
             "predictor_name": clf.predictor_name,
             "display_label": get_predictor_display_label(clf.predictor_name),
+            "weight_learner": _infer_weight_learner(clf.predictor_name),
             "category": clf.category.value,
             "modality": clf.required_modality,
             "n_required_genes": len(clf.required_genes),
@@ -175,10 +182,24 @@ def resolve_cli_classifiers(
     config: RunBenchmarkCliConfig,
     repo_root: Path,
 ) -> Result[tuple[BiomarkerClassifier, ...], str]:
-    """Resolve the active classifier tuple from CLI flags (`--preset`, `--classifier`, `--vs-simple`)."""
-    deconv_ids = {DECONV_PREDICTOR_ID, DECONV_HYBRID_PREDICTOR_ID}
+    """Resolve the active classifier tuple from CLI flags (`--preset`, `--classifier`, `-w`, `--vs-simple`)."""
+    deconv_ids = {
+        DECONV_PREDICTOR_ID,
+        DECONV_HYBRID_PREDICTOR_ID,
+        ELASTICNET_DECONV_ID,
+        RF_DECONV_ID,
+    }
+    deconv_presets = (
+        "auto",
+        "all_32",
+        "all_47",
+        "elasticnet_panels",
+        "rf_panels",
+        "all_weighted",
+        "paired_weighted",
+    )
     needs_deconv_attempt = (
-        config.preset in ("auto", "all_32", "all_47")
+        config.preset in deconv_presets
         or any(name in deconv_ids for name in config.target_classifiers)
     )
     deconv_maybe: Maybe[DeconvClassifierResources] = (
@@ -193,12 +214,24 @@ def resolve_cli_classifiers(
             effective_preset = "all_32" if isinstance(deconv_maybe, Some) else "comparators"
         case "simple_competitors":
             effective_preset = "simple_competitors"
+        case "simple_with_weighted":
+            effective_preset = "simple_with_weighted"
         case "comparators":
             effective_preset = "comparators"
         case "supervised_panels":
             effective_preset = "supervised_panels"
         case "comparators_and_supervised":
             effective_preset = "comparators_and_supervised"
+        case "l2_panels":
+            effective_preset = "l2_panels"
+        case "elasticnet_panels":
+            effective_preset = "elasticnet_panels"
+        case "rf_panels":
+            effective_preset = "rf_panels"
+        case "all_weighted":
+            effective_preset = "all_weighted"
+        case "paired_weighted":
+            effective_preset = "paired_weighted"
         case "all_32":
             effective_preset = "all_32"
         case "all_47":
@@ -210,6 +243,7 @@ def resolve_cli_classifiers(
         preset=effective_preset,
         target_names=config.target_classifiers,
         include_simple_competitors=config.vs_simple,
+        include_weighted_variants=config.include_weighted_variants,
         deconv_resources=deconv_maybe,
     )
 
@@ -536,21 +570,37 @@ def build_arg_parser() -> argparse.ArgumentParser:
         choices=[
             "auto",
             "simple_competitors",
+            "simple_with_weighted",
             "comparators",
             "supervised_panels",
             "comparators_and_supervised",
+            "l2_panels",
+            "elasticnet_panels",
+            "rf_panels",
+            "all_weighted",
+            "paired_weighted",
             "all_32",
             "all_47",
         ],
         default="auto",
-        help="Classifier family preset when --classifier is omitted (default: auto -> all_32 if available, else comparators).",
+        help=(
+            "Classifier family preset when --classifier is omitted (e.g. 'paired_weighted' for unweighted vs. "
+            "L2/ElasticNet/RF side-by-side, or 'simple_with_weighted' for fast simple markers + weighted panels)."
+        ),
     )
     parser.add_argument(
         "-c",
         "--classifier",
         type=str,
         default="",
-        help="Specific predictor_name (or comma-separated list) to train and test (e.g. 'Gene_CXCL9' or 'Supervised_Ayers_GEP').",
+        help="Specific predictor_name (or comma-separated list) to train and test (e.g. 'Ayers_GEP' or 'ElasticNet_IMPRES').",
+    )
+    parser.add_argument(
+        "-w",
+        "--include-weighted-variants",
+        action="store_true",
+        default=False,
+        help="Automatically include the L2 (Supervised_*), ElasticNet (ElasticNet_*), and Random Forest (RF_*) weighted variants of --classifier.",
     )
     parser.add_argument(
         "--vs-simple",
@@ -673,12 +723,24 @@ def _parse_preset(raw: str) -> CliPresetOption:
     match raw:
         case "simple_competitors":
             return "simple_competitors"
+        case "simple_with_weighted":
+            return "simple_with_weighted"
         case "comparators":
             return "comparators"
         case "supervised_panels":
             return "supervised_panels"
         case "comparators_and_supervised":
             return "comparators_and_supervised"
+        case "l2_panels":
+            return "l2_panels"
+        case "elasticnet_panels":
+            return "elasticnet_panels"
+        case "rf_panels":
+            return "rf_panels"
+        case "all_weighted":
+            return "all_weighted"
+        case "paired_weighted":
+            return "paired_weighted"
         case "all_32":
             return "all_32"
         case "all_47":
@@ -697,7 +759,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         deconv_opt = load_optional_deconv_resources(stage3c_maybe, repo_root)
         catalog_df = build_catalog_dataframe(deconv_opt)
         print("=== Registered tme_response Benchmark Classifiers ===", flush=True)
-        with pl.Config(tbl_rows=100, tbl_cols=10, tbl_width_chars=140):
+        with pl.Config(tbl_rows=140, tbl_cols=10, tbl_width_chars=150):
             print(catalog_df, flush=True)
         print(f"\nDefault Simple Competitor Group ({len(DEFAULT_SIMPLE_COMPETITORS)}):", flush=True)
         print("  " + ", ".join(DEFAULT_SIMPLE_COMPETITORS), flush=True)
@@ -711,6 +773,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         preset=_parse_preset(str(args.preset)),
         target_classifiers=tuple(c.strip() for c in str(args.classifier).split(",") if c.strip()),
         vs_simple=bool(args.vs_simple),
+        include_weighted_variants=bool(args.include_weighted_variants),
         eval_mode=_parse_eval_mode(str(args.eval_mode)),
         cohort_ids=tuple(c.strip() for c in str(args.cohorts).split(",") if c.strip()),
         test_cohort_ids=tuple(c.strip() for c in str(args.test_cohorts).split(",") if c.strip()),
