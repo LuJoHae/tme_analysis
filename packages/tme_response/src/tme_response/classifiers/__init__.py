@@ -30,9 +30,13 @@ from .published import (
     build_comparator_classifiers,
 )
 from .registry import (
+    DEFAULT_SIMPLE_COMPETITORS,
+    ClassifierPreset,
     build_all_32_classifiers,
     build_all_47_classifiers,
+    build_simple_competitor_classifiers,
     collect_required_genes,
+    resolve_classifier_selection,
     select_classifiers_by_name,
 )
 from .supervised_panels import (
@@ -44,9 +48,11 @@ from .supervised_panels import (
 __all__ = [
     "BiomarkerClassifier",
     "CalibrationParams",
+    "ClassifierPreset",
     "ClassifierSpec",
     "DECONV_HYBRID_PREDICTOR_ID",
     "DECONV_PREDICTOR_ID",
+    "DEFAULT_SIMPLE_COMPETITORS",
     "DeconvClassifierResources",
     "FittedClassifierArtifact",
     "FittedDeconvMeta42Model",
@@ -62,6 +68,7 @@ __all__ = [
     "build_all_47_classifiers",
     "build_calibrated_prediction_result",
     "build_comparator_classifiers",
+    "build_simple_competitor_classifiers",
     "build_supervised_panel_classifiers",
     "collect_required_genes",
     "deconvolve_rows_instaprism_em",
@@ -71,5 +78,6 @@ __all__ = [
     "make_consensus_meta42_classifier",
     "make_consensus_meta42_hybrid_classifier",
     "make_supervised_gene_panel_classifier",
+    "resolve_classifier_selection",
     "select_classifiers_by_name",
 ]

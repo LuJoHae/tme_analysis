@@ -2,13 +2,46 @@
 
 from __future__ import annotations
 
-from typing import Sequence
+from typing import Final, Literal, Sequence, assert_never
+from returns.maybe import Maybe, Nothing, Some
 from returns.result import Failure, Result, Success
 
-from .deconvolution import DeconvClassifierResources, make_consensus_meta42_classifier
+from .deconvolution import (
+    DECONV_HYBRID_PREDICTOR_ID,
+    DECONV_PREDICTOR_ID,
+    DeconvClassifierResources,
+    make_consensus_meta42_classifier,
+    make_consensus_meta42_hybrid_classifier,
+)
 from .protocol import BiomarkerClassifier
 from .published import build_comparator_classifiers
 from .supervised_panels import build_supervised_panel_classifiers
+
+ClassifierPreset = Literal[
+    "simple_competitors",
+    "comparators",
+    "supervised_panels",
+    "comparators_and_supervised",
+    "all_32",
+    "all_47",
+]
+
+DEFAULT_SIMPLE_COMPETITORS: Final[tuple[str, ...]] = (
+    "TMB_Genomic",
+    "Gene_CD274",
+    "Gene_PDCD1",
+    "Gene_CD8A",
+    "Gene_CXCL9",
+    "CYT",
+    "Ayers_IFNG_6",
+    "Ayers_GEP",
+)
+
+
+def build_simple_competitor_classifiers() -> tuple[BiomarkerClassifier, ...]:
+    """Construct the default 8-biomarker lightweight competitor group (TMB, single genes, CYT, IFNG-6, GEP)."""
+    by_name = {c.predictor_name: c for c in build_comparator_classifiers()}
+    return tuple(by_name[name] for name in DEFAULT_SIMPLE_COMPETITORS if name in by_name)
 
 
 def build_all_32_classifiers(
@@ -53,3 +86,75 @@ def select_classifiers_by_name(
     if missing:
         return Failure(f"Unknown predictor_name(s): {missing}. Available: {sorted(by_name.keys())}")
     return Success(tuple(by_name[n] for n in requested))
+
+
+def resolve_classifier_selection(
+    preset: ClassifierPreset = "comparators",
+    target_names: Sequence[str] = (),
+    include_simple_competitors: bool = False,
+    deconv_resources: Maybe[DeconvClassifierResources] = Nothing,
+    extra_classifiers: Sequence[BiomarkerClassifier] = (),
+) -> Result[tuple[BiomarkerClassifier, ...], str]:
+    """Resolve an explicit classifier tuple from a preset or specific target IDs (+ optional simple competitors)."""
+    cleaned_targets = tuple(dict.fromkeys(n.strip() for n in target_names if n.strip()))
+
+    if cleaned_targets:
+        deconv_ids = {DECONV_PREDICTOR_ID, DECONV_HYBRID_PREDICTOR_ID}
+        needs_deconv = [n for n in cleaned_targets if n in deconv_ids]
+        if needs_deconv and deconv_resources == Nothing:
+            return Failure(
+                f"Classifier(s) {needs_deconv} require Stage 3b/3c Meta42 DeconvClassifierResources."
+            )
+
+        deconv_tuple: tuple[BiomarkerClassifier, ...] = deconv_resources.map(
+            lambda res: (
+                make_consensus_meta42_classifier(res),
+                make_consensus_meta42_hybrid_classifier(res),
+            )
+        ).value_or(())
+        catalog: tuple[BiomarkerClassifier, ...] = (
+            *build_comparator_classifiers(),
+            *build_supervised_panel_classifiers(),
+            *deconv_tuple,
+            *extra_classifiers,
+        )
+        ordered_names = (
+            (*cleaned_targets, *(c for c in DEFAULT_SIMPLE_COMPETITORS if c not in cleaned_targets))
+            if include_simple_competitors
+            else cleaned_targets
+        )
+        return select_classifiers_by_name(catalog, ordered_names)
+
+    match preset:
+        case "simple_competitors":
+            base: tuple[BiomarkerClassifier, ...] = build_simple_competitor_classifiers()
+        case "comparators":
+            base = build_comparator_classifiers()
+        case "supervised_panels":
+            base = (
+                (*build_supervised_panel_classifiers(), *build_simple_competitor_classifiers())
+                if include_simple_competitors
+                else build_supervised_panel_classifiers()
+            )
+        case "comparators_and_supervised":
+            base = (*build_comparator_classifiers(), *build_supervised_panel_classifiers())
+        case "all_32":
+            match deconv_resources:
+                case Some(res):
+                    base = build_all_32_classifiers(res)
+                case _:
+                    return Failure("Preset 'all_32' requires Stage 3b/3c DeconvClassifierResources.")
+        case "all_47":
+            match deconv_resources:
+                case Some(res):
+                    base = build_all_47_classifiers(res)
+                case _:
+                    return Failure("Preset 'all_47' requires Stage 3b/3c DeconvClassifierResources.")
+        case _ as unreachable:
+            assert_never(unreachable)
+
+    if not extra_classifiers:
+        return Success(base)
+    seen = {c.predictor_name for c in base}
+    merged = (*base, *(c for c in extra_classifiers if c.predictor_name not in seen))
+    return Success(merged)

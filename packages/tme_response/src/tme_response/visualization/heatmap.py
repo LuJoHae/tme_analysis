@@ -250,9 +250,9 @@ def create_auc_heatmap(
             "precision": "p_value_precision",
             "accuracy": "p_value_accuracy",
         }
-        cand_p = p_col_map.get(metric, "p_value_vs_half")
-        p_col = cand_p if cand_p in df_enriched.columns else "p_value_vs_half"
-        has_p = p_col in df_enriched.columns
+        cand_p = p_col_map.get(metric, "")
+        p_col = cand_p if cand_p and cand_p in df_enriched.columns else ""
+        has_p = bool(p_col)
 
         formatted_val = pl.col(metric).map_elements(
             lambda v: f"{float(v):.2f}", return_dtype=pl.String
@@ -365,6 +365,12 @@ def create_auc_heatmap(
                 color_scale = alt.Scale(scheme="redblue", domain=[0.30, 0.85], domainMid=0.50, clamp=True)
                 color_title = "Accuracy"
                 text_color_cond = (alt.datum["_color_val"] > 0.70) | (alt.datum["_color_val"] < 0.38)
+            case "brier_score":
+                df_annotated = df_annotated.with_columns(pl.col("brier_score").cast(pl.Float64).alias("_color_val"))
+                color_field = "_color_val"
+                color_scale = alt.Scale(scheme="redblue", domain=[0.12, 0.38], domainMid=0.25, reverse=True, clamp=True)
+                color_title = "Brier Score"
+                text_color_cond = (alt.datum["_color_val"] < 0.16) | (alt.datum["_color_val"] > 0.34)
             case _:
                 df_annotated = df_annotated.with_columns(pl.col(metric).cast(pl.Float64).alias("_color_val"))
                 color_field = "_color_val"
@@ -391,29 +397,32 @@ def create_auc_heatmap(
             "recall": "recall_mean",
             "precision": "precision_mean",
             "accuracy": "accuracy_mean",
+            "brier_score": "brier_mean",
         }
+        lower_is_better = metric == "brier_score"
+        sort_order_str: Literal["ascending", "descending"] = "ascending" if lower_is_better else "descending"
         y_sort: list[str] | alt.EncodingSortField
         if req_ci.issubset(set(df_annotated.columns)):
             match summarize_cross_cohort_metrics(df_annotated, method="random_effects"):
                 case Success(meta_df) if not meta_df.is_empty():
                     meta_sort_col = meta_col_lookup.get(metric, "roc_mean")
-                    meta_order = meta_df.sort(meta_sort_col, descending=True)[y_col].to_list()
+                    meta_order = meta_df.sort(meta_sort_col, descending=not lower_is_better)[y_col].to_list()
                     present = set(meta_order)
                     extras = [
                         p
                         for p in (
                             df_annotated.group_by(y_col)
                             .agg(pl.col(metric).mean().alias("_m"))
-                            .sort("_m", descending=True)[y_col]
+                            .sort("_m", descending=not lower_is_better)[y_col]
                             .to_list()
                         )
                         if p not in present
                     ]
                     y_sort = meta_order + extras
                 case _:
-                    y_sort = alt.EncodingSortField(field=metric, op="mean", order="descending")
+                    y_sort = alt.EncodingSortField(field=metric, op="mean", order=sort_order_str)
         else:
-            y_sort = alt.EncodingSortField(field=metric, op="mean", order="descending")
+            y_sort = alt.EncodingSortField(field=metric, op="mean", order=sort_order_str)
 
         base = alt.Chart(df_annotated).encode(
             x=alt.X(

@@ -29,6 +29,7 @@ def create_summary_forest_plot(
             "recall": ("recall_mean", "recall_lower", "recall_upper", "Mean Recall (95% CI)", [0.25, 0.85], "fixed_0.5"),
             "precision": ("precision_mean", "precision_lower", "precision_upper", "Mean Precision (95% CI)", [0.20, 0.68], "prev"),
             "accuracy": ("accuracy_mean", "accuracy_lower", "accuracy_upper", "Mean Accuracy (95% CI)", [0.38, 0.78], "fixed_0.5"),
+            "brier_score": ("brier_mean", "brier_lower", "brier_upper", "Mean Brier Score (95% CI)", [0.12, 0.34], "fixed_0.25"),
         }
         if metric not in metric_spec_map:
             return Failure(f"Unsupported summary forest metric: '{metric}'.")
@@ -44,13 +45,14 @@ def create_summary_forest_plot(
                 pass
 
         pred_label_col = "predictor_display"
+        lower_is_better = metric == "brier_score"
         summary_df = (
             meta_df.with_columns([
                 pl.col(m_mean_col).alias("mean_metric"),
                 pl.col(m_lo_col).alias("mean_ci_lower"),
                 pl.col(m_hi_col).alias("mean_ci_upper"),
             ])
-            .sort("mean_metric", descending=True)
+            .sort("mean_metric", descending=not lower_is_better)
         )
 
         plot_domain = domain if domain is not None else default_domain
@@ -65,6 +67,8 @@ def create_summary_forest_plot(
             ref_val = (5.0 * base_prev_val) / (8.0 * base_prev_val + 1.0)
         elif ref_kind == "fixed_0.0":
             ref_val = 0.0
+        elif ref_kind == "fixed_0.25":
+            ref_val = 0.25
         else:
             ref_val = 0.50
 
@@ -72,7 +76,7 @@ def create_summary_forest_plot(
             y=alt.Y(
                 f"{pred_label_col}:N",
                 title="Predictor / Biomarker",
-                sort="-x",
+                sort="x" if lower_is_better else "-x",
                 axis=alt.Axis(labelLimit=380, labelFontSize=10, titlePadding=15),
             ),
             color=alt.Color("category:N", title="Category"),
@@ -526,6 +530,7 @@ def create_multi_metric_summary_forest_plot(
             "recall": ("recall_mean", "recall_lower", "recall_upper", "Recall (95% CI)", [0.22, 0.86], "fixed_0.5"),
             "precision": ("precision_mean", "precision_lower", "precision_upper", "Precision (95% CI)", [0.20, 0.68], "prev"),
             "accuracy": ("accuracy_mean", "accuracy_lower", "accuracy_upper", "Accuracy (95% CI)", [0.38, 0.78], "fixed_0.5"),
+            "brier_score": ("brier_mean", "brier_lower", "brier_upper", "Brier (95% CI)", [0.14, 0.34], "fixed_0.25"),
         }
 
         for m_name in metrics:
@@ -582,6 +587,8 @@ def create_multi_metric_summary_forest_plot(
                 ref_x = f2_prev
             elif ref_kind == "fixed_0.0":
                 ref_x = 0.0
+            elif ref_kind == "fixed_0.25":
+                ref_x = 0.25
             else:
                 ref_x = 0.50
 

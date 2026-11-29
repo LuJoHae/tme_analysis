@@ -43,10 +43,12 @@ from .data import (
 from .classifiers import (
     DECONV_HYBRID_PREDICTOR_ID,
     DECONV_PREDICTOR_ID,
+    DEFAULT_SIMPLE_COMPETITORS,
     META42_STATE_COLS,
     SHARED_SUPERVISED_C_GRID,
     BiomarkerClassifier,
     CalibrationParams,
+    ClassifierPreset,
     ClassifierSpec,
     DeconvClassifierResources,
     FittedClassifierArtifact,
@@ -61,6 +63,7 @@ from .classifiers import (
     build_all_47_classifiers,
     build_calibrated_prediction_result,
     build_comparator_classifiers,
+    build_simple_competitor_classifiers,
     build_supervised_panel_classifiers,
     collect_required_genes,
     deconvolve_rows_instaprism_em,
@@ -70,6 +73,7 @@ from .classifiers import (
     make_consensus_meta42_classifier,
     make_consensus_meta42_hybrid_classifier,
     make_supervised_gene_panel_classifier,
+    resolve_classifier_selection,
     select_classifiers_by_name,
 )
 
@@ -280,9 +284,11 @@ __all__ = [
     # Classifiers
     "BiomarkerClassifier",
     "CalibrationParams",
+    "ClassifierPreset",
     "ClassifierSpec",
     "DECONV_HYBRID_PREDICTOR_ID",
     "DECONV_PREDICTOR_ID",
+    "DEFAULT_SIMPLE_COMPETITORS",
     "DeconvClassifierResources",
     "FittedClassifierArtifact",
     "FittedDeconvMeta42Model",
@@ -298,6 +304,7 @@ __all__ = [
     "build_all_47_classifiers",
     "build_calibrated_prediction_result",
     "build_comparator_classifiers",
+    "build_simple_competitor_classifiers",
     "build_supervised_panel_classifiers",
     "collect_required_genes",
     "deconvolve_rows_instaprism_em",
@@ -307,6 +314,7 @@ __all__ = [
     "make_consensus_meta42_classifier",
     "make_consensus_meta42_hybrid_classifier",
     "make_supervised_gene_panel_classifier",
+    "resolve_classifier_selection",
     "select_classifiers_by_name",
     # Signatures
     "compute_cyt_score",

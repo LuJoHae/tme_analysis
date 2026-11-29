@@ -61,6 +61,8 @@ PREDICTOR_DISPLAY_MAP: Final[Mapping[str, str]] = {
     "Supervised_Jiang_CTLs": "Supervised CTLs (L2 Panel)",
     "Supervised_TIDE_Panel": "Supervised TIDE Panel (L2 Panel)",
     "Supervised_MCP_CD8": "Supervised CD8 T cells (L2 Panel)",
+    "Supervised_MCP_Lineages": "Supervised MCP Lineages (L2 Panel)",
+    "Supervised_Ayers_GEP_TMB": "Supervised GEP + TMB (L2 Panel)",
 }
 
 PREDICTOR_CATEGORY_MAP: Final[Mapping[str, str]] = {

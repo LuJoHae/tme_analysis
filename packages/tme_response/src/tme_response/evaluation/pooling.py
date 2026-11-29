@@ -530,6 +530,30 @@ def summarize_cross_cohort_metrics(
         f2_meta = _opt_meta("f2_score", "f2_ci_lower", "f2_ci_upper", (0.0, 1.0), 0.388)
         mcc_meta = _opt_meta("mcc", "mcc_ci_lower", "mcc_ci_upper", (-1.0, 1.0), 0.0)
 
+        if "brier_score" in sub_df.columns:
+            b_arr = sub_df["brier_score"].to_numpy().astype(np.float64)
+            n_for_brier = (
+                np.maximum(sub_df["n_samples"].to_numpy().astype(np.float64), 4.0)
+                if "n_samples" in sub_df.columns
+                else np.full_like(b_arr, 25.0)
+            )
+            b_se = np.maximum(0.25 / np.sqrt(n_for_brier), 0.015)
+            brier_meta = compute_meta_analytic_auc(
+                b_arr.tolist(),
+                np.clip(b_arr - 1.959964 * b_se, 0.0, 1.0).tolist(),
+                np.clip(b_arr + 1.959964 * b_se, 0.0, 1.0).tolist(),
+                clip_bounds=(0.0, 1.0),
+            )
+        else:
+            brier_meta = {
+                pt_key: 0.25,
+                lo_key: 0.25,
+                hi_key: 0.25,
+                "unweighted_mean": 0.25,
+                "i_squared": 0.0,
+                "tau_squared": 0.0,
+            }
+
         has_prev = "baseline_prevalence" in sub_df.columns
         has_n = "n_samples" in sub_df.columns
         if has_prev and has_n:
@@ -592,6 +616,11 @@ def summarize_cross_cohort_metrics(
             "accuracy_upper": acc_meta[hi_key],
             "accuracy_unweighted_mean": acc_meta["unweighted_mean"],
             "accuracy_i_squared": acc_meta["i_squared"],
+            "brier_mean": brier_meta[pt_key],
+            "brier_lower": brier_meta[lo_key],
+            "brier_upper": brier_meta[hi_key],
+            "brier_unweighted_mean": brier_meta["unweighted_mean"],
+            "brier_i_squared": brier_meta["i_squared"],
             "baseline_prevalence": base_prev,
             "n_cohorts": int(sub_df.height),
             "total_samples": total_n,
