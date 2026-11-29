@@ -130,7 +130,7 @@ class BiomarkerPanelDefinition(BaseModel):
 class FittedElasticNetPanelModel(BaseModel):
     """Frozen sparse L1/ElasticNet model weights, selected penalties, and training logit scale."""
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, arbitrary_types_allowed=True)
 
     feature_names: tuple[str, ...]
     scaler_mean: tuple[float, ...]
