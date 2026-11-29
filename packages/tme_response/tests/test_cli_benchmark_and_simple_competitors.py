@@ -23,27 +23,39 @@ from scripts.benchmark_classifiers.run_classifier_benchmark import (
 )
 from tme_response import (
     DEFAULT_SIMPLE_COMPETITORS,
+    META42_STATE_COLS,
     BiomarkerClassifier,
+    DeconvClassifierResources,
+    FittedElasticNetPanelModel,
+    FittedRandomForestPanelModel,
     MultiOmicCohort,
+    SingleCellReferenceMatrix,
     build_comparator_classifiers,
+    build_full_classifier_catalog,
     build_simple_competitor_classifiers,
     build_supervised_panel_classifiers,
     collect_required_genes,
     create_auc_heatmap,
     create_multi_metric_summary_forest_plot,
     create_summary_forest_plot,
+    expand_with_weighted_variant_names,
+    get_predictor_display_label,
+    make_elasticnet_meta42_classifier,
+    make_rf_meta42_classifier,
     resolve_classifier_selection,
+    slice_cohort_to_samples,
     summarize_cross_cohort_metrics,
 )
 
 
 def _make_synthetic_cohorts() -> tuple[MultiOmicCohort, MultiOmicCohort, MultiOmicCohort]:
-    """Construct 3 disjoint synthetic multi-omic cohorts covering simple competitors + Supervised_Ayers_GEP."""
-    clfs = (
-        *build_simple_competitor_classifiers(),
-        *tuple(c for c in build_supervised_panel_classifiers() if c.predictor_name == "Supervised_Ayers_GEP"),
-    )
-    genes = tuple(sorted(collect_required_genes(clfs) | {"GZMA", "PRF1", "CXCL9", "CD8A", "CD274", "PDCD1"}))
+    """Construct 3 disjoint synthetic multi-omic cohorts covering simple competitors, IMPRES, AP_Gated, and GEP."""
+    clfs = resolve_classifier_selection(
+        target_names=("Ayers_GEP", "IMPRES", "Gene_CXCL9_AP_Gated", "Simple_MultiOmic_Panel"),
+        include_weighted_variants=True,
+        include_simple_competitors=True,
+    ).unwrap()
+    genes = tuple(sorted(collect_required_genes(clfs) | {"GZMA", "PRF1", "CXCL9", "CD8A", "CD274", "PDCD1", "B2M"}))
     cohorts: list[MultiOmicCohort] = []
 
     for idx, (cid, cancer) in enumerate((
@@ -77,6 +89,12 @@ def _make_synthetic_cohorts() -> tuple[MultiOmicCohort, MultiOmicCohort, MultiOm
             "sample_id": list(sids),
             "tmb_per_mb": (rng.uniform(1.5, 12.0, size=n) + y_arr * 5.0).tolist(),
         })
+        drv_df = pl.DataFrame({
+            "sample_id": [sids[1], sids[3]],
+            "gene": ["B2M", "JAK1"],
+            "variant_classification": ["Nonsense_Mutation", "Frame_Shift_Del"],
+            "is_inactivating": [True, True],
+        })
         cohorts.append(
             MultiOmicCohort(
                 cohort_id=cid,
@@ -85,7 +103,7 @@ def _make_synthetic_cohorts() -> tuple[MultiOmicCohort, MultiOmicCohort, MultiOm
                 expression_tpm=pl.DataFrame(expr_cols),
                 clinical_annotations=clin_df,
                 tmb_scores=Some(tmb_df),
-                driver_mutations=Nothing,
+                driver_mutations=Some(drv_df),
                 cna_scores=Nothing,
             )
         )
@@ -191,8 +209,103 @@ def test_unknown_classifier_and_missing_deconv_fail_cleanly() -> None:
     assert isinstance(preset_missing, Failure)
 
     cat_df = build_catalog_dataframe(Nothing)
-    assert cat_df.height == 46
+    assert cat_df.height == 112  # 31 comparators + 27 L2 + 27 ElasticNet + 27 RF
     assert int(cat_df["in_simple_competitors"].sum()) == len(DEFAULT_SIMPLE_COMPETITORS)
+    assert set(cat_df["weight_learner"].unique().to_list()) == {
+        "fixed",
+        "l2_ridge",
+        "elasticnet",
+        "random_forest",
+    }
+    # Every single display label across all 112 classifiers must have zero underscores
+    for clf in build_full_classifier_catalog(Nothing):
+        lbl = get_predictor_display_label(clf.predictor_name)
+        assert "_" not in lbl, f"Underscore leaked into display label for {clf.predictor_name}: {lbl}"
+
+
+def test_weighted_learners_l2_elasticnet_rf_have_zero_test_peer_leakage() -> None:
+    """Verify L2, ElasticNet, and RandomForest biomarker & Meta42 classifiers are strictly pointwise at test time."""
+    c1, c2, c3_te = _make_synthetic_cohorts()
+    all_genes = tuple(c for c in c1.expression_tpm.columns if c != "sample_id")
+    rng = np.random.default_rng(77)
+    phi_raw = rng.gamma(shape=1.5, scale=2.0, size=(len(META42_STATE_COLS), len(all_genes)))
+    phi_norm = phi_raw / np.sum(phi_raw, axis=1, keepdims=True)
+    deconv_res = DeconvClassifierResources(
+        sc_weights=tuple(0.5 if i % 2 == 0 else -0.5 for i in range(len(META42_STATE_COLS))),
+        reference_matrix=Some(
+            SingleCellReferenceMatrix(
+                state_cols=META42_STATE_COLS,
+                gene_names=all_genes,
+                phi_matrix=phi_norm,
+                deconv_iters=20,
+            )
+        ),
+    )
+
+    expanded = resolve_classifier_selection(
+        target_names=("Ayers_GEP", "IMPRES", "Gene_CXCL9_AP_Gated", "Simple_MultiOmic_Panel"),
+        include_weighted_variants=True,
+        deconv_resources=Some(deconv_res),
+    ).unwrap()
+    assert set(expand_with_weighted_variant_names(("Ayers_GEP",))) == {
+        "Ayers_GEP",
+        "Supervised_Ayers_GEP",
+        "ElasticNet_Ayers_GEP",
+        "RF_Ayers_GEP",
+    }
+
+    deconv_en = make_elasticnet_meta42_classifier(deconv_res)
+    deconv_rf = make_rf_meta42_classifier(deconv_res)
+
+    s0 = c3_te.sample_ids[0]
+    row0 = c3_te.expression_tpm.filter(pl.col("sample_id") == s0)
+    c3_single = slice_cohort_to_samples(c3_te, [s0])
+
+    fitted_pairs = []
+    for clf in (*expanded, deconv_en, deconv_rf):
+        art = clf.fit((c1, c2)).unwrap()
+        if isinstance(art.model_state, FittedElasticNetPanelModel):
+            assert 1 <= art.model_state.n_nonzero <= len(art.model_state.coef)
+        if isinstance(art.model_state, FittedRandomForestPanelModel):
+            assert len(art.model_state.feature_importances) == len(art.model_state.feature_names)
+        p_batch = clf.predict(c3_te, art).unwrap().predictions.filter(pl.col("sample_id") == s0)
+        p_single = clf.predict(c3_single, art).unwrap().predictions
+        for col in ("raw_score", "score", "probability", "binary_call"):
+            assert np.allclose(p_batch[col].to_numpy(), p_single[col].to_numpy(), atol=1e-11), (
+                f"Batch vs single mismatch in {clf.predictor_name} ({col})"
+            )
+        fitted_pairs.append((clf, art, p_batch))
+
+    @settings(max_examples=12, deadline=None)
+    @given(peer_scale=st.floats(min_value=0.05, max_value=250.0, allow_nan=False, allow_infinity=False))
+    def _check_peer_perturbation(peer_scale: float) -> None:
+        peers = c3_te.expression_tpm.filter(pl.col("sample_id") != s0).with_columns([
+            (pl.col(g) * peer_scale + 9.0).alias(g) for g in all_genes
+        ])
+        c3_perturbed = MultiOmicCohort(
+            cohort_id=c3_te.cohort_id,
+            cancer_type=c3_te.cancer_type,
+            sample_ids=c3_te.sample_ids,
+            expression_tpm=pl.concat([row0, peers], how="vertical"),
+            clinical_annotations=c3_te.clinical_annotations,
+            tmb_scores=c3_te.tmb_scores,
+            driver_mutations=c3_te.driver_mutations,
+            cna_scores=Nothing,
+        )
+        for clf_i, art_i, p_batch_i in fitted_pairs:
+            p_pert = clf_i.predict(c3_perturbed, art_i).unwrap().predictions.filter(pl.col("sample_id") == s0)
+            for col in ("raw_score", "score", "probability", "binary_call"):
+                assert np.allclose(p_batch_i[col].to_numpy(), p_pert[col].to_numpy(), atol=1e-11), (
+                    f"Peer leakage in {clf_i.predictor_name} ({col})"
+                )
+
+    _check_peer_perturbation()
+
+    # Check presets simple_with_weighted and paired_weighted
+    sww = resolve_classifier_selection(preset="simple_with_weighted").unwrap()
+    assert len(sww) == 14  # 8 simple + 6 weighted simple panels
+    pw = resolve_classifier_selection(preset="paired_weighted", deconv_resources=Some(deconv_res)).unwrap()
+    assert len(pw) == 115  # 31 comparators + 1 Meta42 + 27 L2 + 28 ElasticNet + 28 RF
 
 
 def test_single_classifier_cli_and_all_eight_metrics_plotting(tmp_path: Path) -> None:
