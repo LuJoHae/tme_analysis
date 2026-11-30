@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
-from typing import Literal, Sequence
+from typing import Literal, Sequence, assert_never
 import numpy as np
+import numpy.typing as npt
 import polars as pl
 from pydantic import BaseModel, ConfigDict
+from returns.maybe import Maybe, Nothing, Some
 from returns.result import Failure, Result, Success
-from sklearn.linear_model import LogisticRegression
+from sklearn.linear_model import LogisticRegression  # type: ignore[import-untyped]
 
 
 class DCAResultRecord(BaseModel):
@@ -23,23 +25,33 @@ class DCAResultRecord(BaseModel):
 
 
 def calibrate_probabilities(
-    y_true: np.ndarray,
-    y_score: np.ndarray,
-    method: Literal["logistic", "minmax"] = "logistic",
-) -> np.ndarray:
-    """Calibrate continuous biomarker scores into well-behaved predicted probabilities in [0, 1]."""
-    if method == "logistic":
-        # Fit univariable logistic regression (Platt scaling)
-        clf = LogisticRegression(solver="lbfgs")
-        clf.fit(y_score.reshape(-1, 1), y_true)
-        probs = clf.predict_proba(y_score.reshape(-1, 1))[:, 1]
-        return np.asarray(probs, dtype=float)
-    else:
-        # Min-max normalization
-        s_min, s_max = float(np.min(y_score)), float(np.max(y_score))
-        if s_max > s_min:
-            return (y_score - s_min) / (s_max - s_min)
-        return np.full_like(y_score, 0.5)
+    y_true: npt.NDArray[np.int64] | npt.NDArray[np.float64],
+    y_score: npt.NDArray[np.float64],
+    method: Literal["precalibrated", "logistic", "minmax"] = "logistic",
+) -> npt.NDArray[np.float64]:
+    """Calibrate continuous biomarker scores into predicted probabilities in [0, 1]."""
+    match method:
+        case "precalibrated":
+            in_unit_interval = bool(np.all((y_score >= 0.0) & (y_score <= 1.0)))
+            return (
+                np.clip(y_score, 0.0, 1.0)
+                if in_unit_interval
+                else 1.0 / (1.0 + np.exp(-np.clip(y_score, -30.0, 30.0)))
+            )
+        case "logistic":
+            clf = LogisticRegression(solver="lbfgs")
+            clf.fit(y_score.reshape(-1, 1), y_true)
+            probs = clf.predict_proba(y_score.reshape(-1, 1))[:, 1]
+            return np.asarray(probs, dtype=np.float64)
+        case "minmax":
+            s_min, s_max = float(np.min(y_score)), float(np.max(y_score))
+            return (
+                (y_score - s_min) / (s_max - s_min)
+                if s_max > s_min
+                else np.full_like(y_score, 0.5)
+            )
+        case _ as unreachable:
+            assert_never(unreachable)
 
 
 def calculate_decision_curve(
@@ -47,35 +59,35 @@ def calculate_decision_curve(
     y_score: Sequence[float],
     predictor_name: str = "Biomarker",
     thresholds: Sequence[float] | None = None,
-    calibration: Literal["logistic", "minmax"] = "logistic",
+    calibration: Literal["precalibrated", "logistic", "minmax"] = "logistic",
+    y_prob: Maybe[Sequence[float]] = Nothing,
 ) -> Result[pl.DataFrame, str]:
     """Compute Decision Curve Analysis (DCA) comparing the biomarker model against Treat All and Treat None.
 
-    Parameters
-    ----------
-    y_true : Sequence[float | int | bool]
-        Binary ground truth clinical response (1 = responder, 0 = non-responder).
-    y_score : Sequence[float]
-        Continuous predictor score.
-    predictor_name : str
-        Display name of the biomarker predictor.
-    thresholds : Sequence[float] | None
-        Grid of decision threshold probabilities (defaults to 0.05 to 0.80 by step 0.025).
-    calibration : 'logistic' | 'minmax'
-        Method to map continuous scores to calibrated probabilities.
-
-    Returns
-    -------
-    Result[pl.DataFrame, str]
-        Polars DataFrame containing threshold, strategy, net_benefit, and interventions_avoided.
+    When `y_prob` is `Some(...)`, uses the strictly training-calibrated out-of-sample probabilities
+    directly with zero test-label Platt refitting.
     """
     try:
-        t_arr = np.asarray(y_true, dtype=int)
-        s_arr = np.asarray(y_score, dtype=float)
+        t_arr = np.asarray(y_true, dtype=np.int64)
+        s_arr = np.asarray(y_score, dtype=np.float64)
 
-        valid_mask = np.isfinite(t_arr) & np.isfinite(s_arr)
-        t_clean = t_arr[valid_mask]
-        s_clean = s_arr[valid_mask]
+        match y_prob:
+            case Some(probs):
+                p_arr = np.asarray(probs, dtype=np.float64)
+                if len(p_arr) != len(t_arr):
+                    return Failure(f"Probability length ({len(p_arr)}) does not match y_true ({len(t_arr)}).")
+                valid_mask = np.isfinite(t_arr) & np.isfinite(p_arr)
+                t_clean = t_arr[valid_mask]
+                prob_pred = np.clip(p_arr[valid_mask], 0.0, 1.0)
+            case _:
+                valid_mask = np.isfinite(t_arr) & np.isfinite(s_arr)
+                t_clean = t_arr[valid_mask]
+                s_clean = s_arr[valid_mask]
+                if len(t_clean) < 5 or int(np.sum(t_clean)) < 1 or int(np.sum(t_clean)) == len(t_clean):
+                    return Failure(
+                        f"Invalid outcome distribution for DCA: N={len(t_clean)}, Positives={int(np.sum(t_clean))}"
+                    )
+                prob_pred = calibrate_probabilities(t_clean, s_clean, method=calibration)
 
         n_samples = len(t_clean)
         n_pos = int(np.sum(t_clean))
@@ -83,13 +95,11 @@ def calculate_decision_curve(
         if n_samples < 5 or n_pos < 1 or n_pos == n_samples:
             return Failure(f"Invalid outcome distribution for DCA: N={n_samples}, Positives={n_pos}")
 
-        if thresholds is None:
-            threshold_grid = np.linspace(0.05, 0.80, 31)
-        else:
-            threshold_grid = np.asarray(thresholds, dtype=float)
-
-        prob_pred = calibrate_probabilities(t_clean, s_clean, method=calibration)
-        prevalence = n_pos / n_samples
+        threshold_grid = (
+            np.linspace(0.05, 0.80, 31)
+            if thresholds is None
+            else np.asarray(thresholds, dtype=np.float64)
+        )
 
         records: list[dict[str, object]] = []
 

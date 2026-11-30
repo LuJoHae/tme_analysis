@@ -44,13 +44,71 @@ PREDICTOR_DISPLAY_MAP: Final[Mapping[str, str]] = {
     "Jiang_Texh": "T cell Exhaustion (Jiang et al., 2018)",
     "Jiang_Texh_Inverted": "Inverted T cell Exhaustion (Jiang et al., 2018)",
     "Deconvolution_Inference_Our": "Deconvolution Inference (Our)",
+    "Deconvolution_Hybrid_RNA": "Deconvolution + RNA Hybrid (Our)",
     "Cohort_Optimized_Deconv": "Cohort-Optimized Deconvolution (Our Model, 2026)",
+    "Supervised_Ayers_GEP": "Supervised Ayers GEP (L2 Panel)",
+    "Supervised_Ayers_IFNG_6": "Supervised IFNG 6 (L2 Panel)",
+    "Supervised_CYT": "Supervised CYT (L2 Panel)",
+    "Supervised_Cristescu_GEP": "Supervised Merck GEP (L2 Panel)",
+    "Supervised_Fehrenbacher_Teff": "Supervised Teff (L2 Panel)",
+    "Supervised_Davoli_CIS": "Supervised CIS (L2 Panel)",
+    "Supervised_Messina_CKS": "Supervised 12 Chemokine (L2 Panel)",
+    "Supervised_Roh_IS": "Supervised Immune Score (L2 Panel)",
+    "Supervised_Wu_MIAS": "Supervised MIAS (L2 Panel)",
+    "Supervised_Huang_NRS": "Supervised NRS (L2 Panel)",
+    "Supervised_IPRES": "Supervised IPRES (L2 Panel)",
+    "Supervised_Nurmik_CAFs": "Supervised CAFs (L2 Panel)",
+    "Supervised_Jiang_CTLs": "Supervised CTLs (L2 Panel)",
+    "Supervised_TIDE_Panel": "Supervised TIDE Panel (L2 Panel)",
+    "Supervised_MCP_CD8": "Supervised CD8 T cells (L2 Panel)",
+    "Supervised_MCP_Lineages": "Supervised MCP Lineages (L2 Panel)",
+    "Supervised_Ayers_GEP_TMB": "Supervised GEP + TMB (L2 Panel)",
+    "RandomGenes_LogReg": "Random 15 Genes (Logistic Regression)",
+    "RandomGenes_SVM": "Random 15 Genes (RBF SVM)",
+    "RandomGenes_XGBoost": "Random 15 Genes (XGBoost)",
+    "RandomGenes_MLP": "Random 15 Genes (MLP)",
+    "RandomGenes_PyTorch": "Random 15 Genes (PyTorch Net)",
+    "Example_PyTorch_Classifier": "Example PyTorch Net (8 Immune Genes)",
 }
 
 PREDICTOR_CATEGORY_MAP: Final[Mapping[str, str]] = {
     "MCP_CD8_T_cells": "Signature",
     "TIDE_Inverted": "Signature",
     "Deconvolution_Inference_Our": "Cell Deconvolution",
+    "Deconvolution_Hybrid_RNA": "Cell Deconvolution",
+    "ElasticNet_Deconvolution_Meta42": "Cell Deconvolution",
+    "RF_Deconvolution_Meta42": "Cell Deconvolution",
+}
+
+PANEL_SHORT_DISPLAY_MAP: Final[Mapping[str, str]] = {
+    "Simple_RNA_Panel": "Simple RNA Markers",
+    "Simple_MultiOmic_Panel": "Simple RNA + TMB",
+    "Ayers_GEP": "Ayers GEP",
+    "Cristescu_GEP": "Merck GEP",
+    "Davoli_CIS": "CIS",
+    "Fehrenbacher_Teff": "Teff",
+    "Ayers_IFNG_6": "IFNG 6",
+    "Jiang_CTLs": "CTLs",
+    "Messina_CKS": "12 Chemokine",
+    "Wu_MIAS": "MIAS",
+    "Roh_IS": "Immune Score",
+    "Huang_NRS": "NRS",
+    "IPRES": "IPRES",
+    "Nurmik_CAFs": "CAFs",
+    "TIDE_Panel": "TIDE Panel",
+    "MCP_Lineages": "MCP Lineages",
+    "Ayers_GEP_TMB": "GEP + TMB",
+    "CYT": "CYT",
+    "CD8_Duo": "CD8 Duo",
+    "Freeman_PGM": "PGM",
+    "GeneBio_TargetComposite": "Target Composite",
+    "IMPRES": "IMPRES",
+    "Jiang_TAMs": "TAMs",
+    "Jiang_Texh": "T cell Exhaustion",
+    "Kong_NetBio_PD1": "NetBio PD1",
+    "CXCL9_TMB": "CXCL9 + TMB",
+    "CXCL9_AP_Gated": "CXCL9 AP Gated",
+    "Deconvolution_Meta42": "Deconvolution Meta42",
 }
 
 CANONICAL_CANCER_TYPE_MAP: Final[Mapping[str, str]] = {
@@ -75,18 +133,18 @@ CANONICAL_CANCER_TYPE_MAP: Final[Mapping[str, str]] = {
 }
 
 COHORT_METADATA_MAP: Final[Mapping[str, Mapping[str, object]]] = {
-    "Hugo-iAtlas": {"author": "Hugo et al.", "year": "2016", "cancer": "Melanoma", "n": 27},
-    "Riaz-iAtlas": {"author": "Riaz et al.", "year": "2017", "cancer": "Melanoma", "n": 98},
+    "Hugo-iAtlas": {"author": "Hugo et al.", "year": "2016", "cancer": "Melanoma", "n": 26},
+    "Riaz-iAtlas": {"author": "Riaz et al.", "year": "2017", "cancer": "Melanoma", "n": 49},
     "Liu-iAtlas": {"author": "Liu et al.", "year": "2019", "cancer": "Melanoma", "n": 122},
-    "Gide-iAtlas": {"author": "Gide et al.", "year": "2019", "cancer": "Melanoma", "n": 91},
+    "Gide-iAtlas": {"author": "Gide et al.", "year": "2019", "cancer": "Melanoma", "n": 73},
     "Rosenberg-iAtlas": {"author": "Rosenberg et al.", "year": "2016", "cancer": "Urothelial Bladder", "n": 298},
     "McDermott-iAtlas": {"author": "McDermott et al.", "year": "2018", "cancer": "Clear Cell Renal Cell Carcinoma", "n": 247},
-    "Padron-iAtlas": {"author": "Padron et al.", "year": "2022", "cancer": "Pancreatic Ductal", "n": 85},
+    "Padron-iAtlas": {"author": "Padron et al.", "year": "2022", "cancer": "Pancreatic Ductal", "n": 56},
     "Anders-iAtlas": {"author": "Anders et al.", "year": "2022", "cancer": "Triple Negative Breast", "n": 31},
     "Choueiri-iAtlas": {"author": "Choueiri et al.", "year": "2016", "cancer": "Clear Cell Renal Cell Carcinoma", "n": 16},
-    "Melanoma-Combined": {"prefix": "Combined", "cancer": "Melanoma", "n": 338},
+    "Melanoma-Combined": {"prefix": "Combined", "cancer": "Melanoma", "n": 270},
     "RenalCell-Combined": {"prefix": "Combined", "cancer": "Renal Cell Carcinoma", "n": 263},
-    "PanCancer-Combined": {"prefix": "Combined", "cancer": "Pan Cancer", "n": 1015},
+    "PanCancer-Combined": {"prefix": "Combined", "cancer": "Pan Cancer", "n": 918},
 }
 
 CANONICAL_CANCER_ORDER: Final[tuple[str, ...]] = (
@@ -119,6 +177,17 @@ def get_predictor_display_label(raw_name: str) -> str:
     """Return a human-readable predictor name with publication citation and zero underscores."""
     if raw_name in PREDICTOR_DISPLAY_MAP:
         return PREDICTOR_DISPLAY_MAP[raw_name]
+
+    for pfx, family_lbl, tag_lbl in (
+        ("Supervised_", "Supervised", "L2 Panel"),
+        ("ElasticNet_", "ElasticNet", "L1/L2 Panel"),
+        ("RF_", "Random Forest", "RF Panel"),
+    ):
+        if raw_name.startswith(pfx):
+            stem = raw_name.removeprefix(pfx)
+            short_name = PANEL_SHORT_DISPLAY_MAP.get(stem, stem.replace("_", " ").strip())
+            return f"{family_lbl} {short_name} ({tag_lbl})"
+
     # Fallback: clean underscores
     cleaned = raw_name.replace("_", " ").strip()
     return cleaned
@@ -161,6 +230,41 @@ def get_cohort_display_label(
     return base_name
 
 
+def get_compact_cohort_display_label(
+    cohort_id: str,
+    cancer_type: str | None = None,
+    n_samples: int | None = None,
+    baseline_prevalence: float | None = None,
+    show_orr: bool = False,
+) -> str:
+    """Format a concise cohort label omitting redundant cancer type when grouped under a spanning header."""
+    meta = COHORT_METADATA_MAP.get(cohort_id)
+    if meta is not None:
+        c_type = (
+            normalize_cancer_type(cancer_type)
+            if cancer_type
+            else str(meta.get("cancer", "Pan Cancer"))
+        )
+        base_name = (
+            f"{meta['author']}, {meta['year']}"
+            if "author" in meta and "year" in meta
+            else f"{meta.get('prefix', 'Combined')} {c_type}"
+        )
+        canonical_n = n_samples if n_samples is not None and n_samples > 0 else meta.get("n")
+    else:
+        base_name = clean_string_remove_hyphens(cohort_id.replace("iAtlas", "").strip())
+        canonical_n = n_samples
+
+    orr_part = (
+        f", ORR={int(round(100.0 * baseline_prevalence))}%"
+        if show_orr and baseline_prevalence is not None and 0.0 < baseline_prevalence < 1.0
+        else ""
+    )
+    if canonical_n is not None and int(str(canonical_n)) > 0:
+        return f"{base_name} (n={canonical_n}{orr_part})"
+    return base_name
+
+
 def with_display_labels(
     df: pl.DataFrame,
     cohort_col: str = "cohort_id",
@@ -179,7 +283,7 @@ def with_display_labels(
             .alias("predictor_display")
         )
 
-    # 2. Cohort display mapping
+    # 2. Cohort display mapping (uses per-(cohort, stratum) max n_samples to show exact stratum N without splitting multi-omic columns)
     if cohort_col in res.columns:
         has_cancer = cancer_type_col in res.columns
         has_n = n_samples_col in res.columns
@@ -188,14 +292,24 @@ def with_display_labels(
         if has_cancer:
             cols_to_select.append(cancer_type_col)
         if has_n:
-            cols_to_select.append(n_samples_col)
+            over_cols = [
+                c for c in (cohort_col, "time_stratum", "response_stratum") if c in res.columns
+            ]
+            res = res.with_columns(
+                pl.col(n_samples_col).max().over(over_cols).alias("_canonical_stratum_n")
+            )
+            cols_to_select.append("_canonical_stratum_n")
 
         def _map_cohort_cell(s: dict[str, object]) -> str:
             cid = str(s[cohort_col])
+            n_s = (
+                int(str(s["_canonical_stratum_n"]))
+                if has_n and s.get("_canonical_stratum_n") is not None
+                else None
+            )
             if cid in COHORT_METADATA_MAP:
-                return get_cohort_display_label(cid)
+                return get_cohort_display_label(cid, n_samples=n_s)
             ctype = str(s[cancer_type_col]) if has_cancer and s.get(cancer_type_col) else None
-            n_s = int(str(s[n_samples_col])) if has_n and s.get(n_samples_col) is not None else None
             return get_cohort_display_label(cid, ctype, n_s)
 
         if len(cols_to_select) == 1:
@@ -210,6 +324,8 @@ def with_display_labels(
                 .map_elements(_map_cohort_cell, return_dtype=pl.String)
                 .alias("cohort_display")
             )
+            if "_canonical_stratum_n" in res.columns:
+                res = res.drop("_canonical_stratum_n")
 
     # 3. Category display cleaning (remove underscores, title case, apply overrides)
     if "category" in res.columns:
@@ -276,7 +392,8 @@ def get_canonical_cohort_order(
         meta = COHORT_METADATA_MAP.get(cid, {})
 
         is_combined = (
-            row.get("pooling_strategy") == "standardized"
+            row.get("pooling_strategy")
+            in ("standardized", "loco_standardized", "holdout_standardized", "cv_pooled")
             or cid.endswith("-Combined")
             or "prefix" in meta
             or "Combined" in label

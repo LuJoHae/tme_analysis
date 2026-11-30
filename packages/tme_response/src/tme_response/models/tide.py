@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import numpy as np
 import polars as pl
+from returns.maybe import Maybe, Nothing, Some
 from returns.result import Failure, Result, Success
 
-from ..schemas import MultiOmicCohort, PredictionResult
+from ..schemas import FittedSignatureReference, MultiOmicCohort, PredictionResult
 from ..types import PredictorCategory
 
 # Cytotoxic T Lymphocyte (CTL) reference markers
@@ -21,8 +21,9 @@ TAM_M2_EXCLUSION_GENES = ("CD163", "MRC1", "MS4A4A", "VSIG4")
 def compute_tide_score(
     cohort: MultiOmicCohort,
     invert_for_response: bool = True,
+    reference: Maybe[FittedSignatureReference] = Nothing,
 ) -> Result[PredictionResult, str]:
-    """Calculate the TIDE immune evasion score with cohort-level gene zero-centering.
+    """Calculate the TIDE immune evasion score with cohort or training-reference gene centering.
 
     Higher TIDE score indicates stronger immune evasion (dysfunction or exclusion),
     which predicts non-response.
@@ -37,8 +38,6 @@ def compute_tide_score(
         if not avail_ctl:
             return Failure(f"No CTL marker genes available in {cohort.cohort_id}.")
 
-        # 2. Extract numeric expression matrix for centering
-        sample_ids = expr["sample_id"].to_list()
         ctl_exprs = [
             (pl.col(g) + 1.0).log(base=2) for g in avail_ctl
         ]
@@ -47,7 +46,7 @@ def compute_tide_score(
             sum_ctl = sum_ctl + c
         ctl_mean = sum_ctl / float(len(avail_ctl))
 
-        # 3. Compute exclusion score from CAF, MDSC, and M2 TAM signatures
+        # 2. Compute exclusion score from CAF, MDSC, and M2 TAM signatures
         exclusion_genes = [
             g for g in (CAF_EXCLUSION_GENES + MDSC_EXCLUSION_GENES + TAM_M2_EXCLUSION_GENES)
             if g in cols
@@ -63,9 +62,16 @@ def compute_tide_score(
             sum_excl = sum_excl + e
         excl_score = sum_excl / float(len(exclusion_genes))
 
-        # Standardize CTL and Exclusion across cohort
-        ctl_z = (ctl_mean - ctl_mean.mean()) / ctl_mean.std(ddof=0).fill_nan(1.0)
-        excl_z = (excl_score - excl_score.mean()) / excl_score.std(ddof=0).fill_nan(1.0)
+        # Standardize CTL and Exclusion across training reference if provided, else within-cohort
+        match reference:
+            case Some(ref):
+                ctl_sd = ref.tide_ctl_std if ref.tide_ctl_std > 1e-9 else 1.0
+                excl_sd = ref.tide_excl_std if ref.tide_excl_std > 1e-9 else 1.0
+                ctl_z = ((ctl_mean - ref.tide_ctl_mean) / ctl_sd).fill_nan(0.0)
+                excl_z = ((excl_score - ref.tide_excl_mean) / excl_sd).fill_nan(0.0)
+            case _:
+                ctl_z = (ctl_mean - ctl_mean.mean()) / ctl_mean.std(ddof=0).fill_nan(1.0)
+                excl_z = (excl_score - excl_score.mean()) / excl_score.std(ddof=0).fill_nan(1.0)
 
         # Dysfunction proxy: high exclusion in presence of high CTL
         # Overall TIDE evasion score: positive when CTL is high & dysfunctional, or CTL is low & excluded

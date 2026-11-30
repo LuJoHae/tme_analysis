@@ -48,21 +48,19 @@ def compute_mcp_lineage_scores(cohort: MultiOmicCohort) -> Result[pl.DataFrame, 
 
 def compute_cd8_infiltrate_predictor(cohort: MultiOmicCohort) -> Result[PredictionResult, str]:
     """Use CD8+ T-cell infiltration estimate directly as an ICB response predictor."""
-    match compute_mcp_lineage_scores(cohort):
-        case Failure(err):
-            return Failure(err)
-        case Success(df):
-            if "mcp_CD8_T_cells" not in df.columns:
-                return Failure("CD8 T-cell markers not present in cohort.")
-
-            pred_df = df.select([
-                pl.col("sample_id"),
-                pl.col("mcp_CD8_T_cells").alias("score"),
-            ])
-            return Success(
+    return compute_mcp_lineage_scores(cohort).bind(
+        lambda df: (
+            Failure("CD8 T-cell markers not present in cohort.")
+            if "mcp_CD8_T_cells" not in df.columns
+            else Success(
                 PredictionResult(
                     predictor_name="MCP_CD8_T_cells",
                     category=PredictorCategory.CELL_DECONVOLUTION,
-                    predictions=pred_df,
+                    predictions=df.select([
+                        pl.col("sample_id"),
+                        pl.col("mcp_CD8_T_cells").alias("score"),
+                    ]),
                 )
             )
+        )
+    )

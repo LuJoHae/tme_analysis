@@ -2,17 +2,20 @@
 
 from __future__ import annotations
 
-import numpy as np
 import polars as pl
+from returns.maybe import Maybe, Nothing, Some
 from returns.result import Failure, Result, Success
 
 from tme_datasets.genesets.collections import AYERS_T_CELL_INFLAMED_GEP
 
-from ..schemas import MultiOmicCohort, PredictionResult
+from ..schemas import FittedSignatureReference, MultiOmicCohort, PredictionResult
 from ..types import PredictorCategory
 
 
-def compute_gep_score(cohort: MultiOmicCohort) -> Result[PredictionResult, str]:
+def compute_gep_score(
+    cohort: MultiOmicCohort,
+    reference: Maybe[FittedSignatureReference] = Nothing,
+) -> Result[PredictionResult, str]:
     """Calculate the Ayers 18-gene expanded T-cell inflamed GEP score.
 
     Computes standardized mean z-score across available signature genes:
@@ -30,11 +33,18 @@ def compute_gep_score(cohort: MultiOmicCohort) -> Result[PredictionResult, str]:
                 f"({len(available_genes)}/{len(AYERS_T_CELL_INFLAMED_GEP.genes)})."
             )
 
-        # Standardize each gene across samples: (log2(x + 1) - mean) / std
+        # Standardize each gene using training reference if provided, else within-cohort
         z_exprs = []
         for g in available_genes:
             log_col = (pl.col(g) + 1.0).log(base=2)
-            z_col = (log_col - log_col.mean()) / log_col.std(ddof=0)
+            match reference:
+                case Some(ref):
+                    mu_g = ref.gene_log2_means.get(g, 0.0)
+                    sd_g = ref.gene_log2_stds.get(g, 1.0)
+                    denom = sd_g if sd_g > 1e-9 else 1.0
+                    z_col = (log_col - mu_g) / denom
+                case _:
+                    z_col = (log_col - log_col.mean()) / log_col.std(ddof=0)
             z_exprs.append(z_col.fill_nan(0.0))
 
         # Compute average z-score across genes

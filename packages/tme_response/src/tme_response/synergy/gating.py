@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import polars as pl
-from returns.maybe import Nothing, Some
+from returns.maybe import Maybe, Nothing, Some
 from returns.result import Failure, Result, Success
 
-from ..schemas import MultiOmicCohort, PredictionResult
+from ..schemas import FittedSignatureReference, MultiOmicCohort, PredictionResult
 from ..types import PredictorCategory
 
 
@@ -14,11 +14,12 @@ def apply_antigen_presentation_gating(
     cohort: MultiOmicCohort,
     base_prediction: PredictionResult,
     gating_genes: tuple[str, ...] = ("B2M", "JAK1", "JAK2"),
+    reference: Maybe[FittedSignatureReference] = Nothing,
 ) -> Result[PredictionResult, str]:
     """Gate response score by somatic mutations in core antigen presentation genes.
 
     If a sample harbors an inactivating somatic mutation in B2M, JAK1, or JAK2,
-    its response score is gated to the minimum cohort score, reflecting structural resistance.
+    its response score is gated below the reference/cohort minimum score, reflecting structural resistance.
     """
     match cohort.driver_mutations:
         case Some(drv_df):
@@ -35,7 +36,12 @@ def apply_antigen_presentation_gating(
                 )
 
                 preds = base_prediction.predictions
-                min_score = float(preds["score"].min() or 0.0)
+                match reference:
+                    case Some(ref) if base_prediction.predictor_name in ref.ap_gating_floors:
+                        min_score = ref.ap_gating_floors[base_prediction.predictor_name]
+                    case _:
+                        raw_min = preds["score"].min()
+                        min_score = float(str(raw_min)) if raw_min is not None else 0.0
 
                 # Gate: if sample is in inactivated_samples, set to min_score - 1.0
                 gated_df = preds.with_columns(
@@ -57,6 +63,5 @@ def apply_antigen_presentation_gating(
             except Exception as exc:
                 return Failure(f"Failed to apply antigen presentation gating: {exc}")
         case _:
-            # If no driver mutations available, return base prediction unmodified
-            return Success(base_prediction)
+            return Failure(f"No driver mutations available in cohort {cohort.cohort_id}.")
 

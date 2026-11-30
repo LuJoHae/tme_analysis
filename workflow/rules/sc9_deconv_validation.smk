@@ -144,7 +144,10 @@ rule sc9_plot_validation_figures:
     input:
         script="scripts/sc9_milo_deconv_validation/07_plot_figures.py",
         bench_summary=f"{SC9_DIR_CONC}/multi_resolution_benchmark_summary.parquet",
+        iatlas_metrics=f"{MP_3E5_DIR}/iatlas_benchmark_metrics.parquet",
     output:
+        summary_svg=f"{SC9_RESULTS_DIR}/fig_sc9_resolution_states_datasets_summary.svg",
+        summary_png=f"{SC9_RESULTS_DIR}/fig_sc9_resolution_states_datasets_summary.png",
         fig1_svg=f"{SC9_RESULTS_DIR}/fig1_predictive_capacity_benchmark.svg",
         fig1_png=f"{SC9_RESULTS_DIR}/fig1_predictive_capacity_benchmark.png",
         fig2_svg=f"{SC9_RESULTS_DIR}/fig2_signature_collinearity_benchmark.svg",
@@ -162,6 +165,8 @@ rule sc9_plot_validation_figures:
 
 rule run_sc9_deconv_pipeline:
     input:
+        f"{SC9_RESULTS_DIR}/fig_sc9_resolution_states_datasets_summary.svg",
+        f"{SC9_RESULTS_DIR}/fig_sc9_resolution_states_datasets_summary.png",
         f"{SC9_RESULTS_DIR}/fig1_predictive_capacity_benchmark.svg",
         f"{SC9_RESULTS_DIR}/fig1_predictive_capacity_benchmark.png",
         f"{SC9_RESULTS_DIR}/fig2_signature_collinearity_benchmark.svg",

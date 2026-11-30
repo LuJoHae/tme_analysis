@@ -128,10 +128,12 @@ def filter_stratum_by_mode(df: pl.DataFrame, mode: AggregationMode) -> pl.DataFr
         case AggregationMode.COHORT_MEAN:
             return base_pre_std.filter(pl.col("pooling_strategy") == "cohort")
         case AggregationMode.PANCANCER_POOL:
-            return base_pre_std.filter(
-                (pl.col("cohort_id") == "PanCancer-Combined")
-                & (pl.col("pooling_strategy") == "standardized")
-            )
+            pancan = base_pre_std.filter(pl.col("cohort_id") == "PanCancer-Combined")
+            for pref_strat in ("loco_standardized", "holdout_standardized", "cv_pooled", "standardized"):
+                cand = pancan.filter(pl.col("pooling_strategy") == pref_strat)
+                if not cand.is_empty():
+                    return cand
+            return pancan.head(0)
         case _ as unreachable:
             assert_never(unreachable)
 
@@ -374,14 +376,25 @@ def create_benchmark_bar_chart(
         df_enriched = with_display_labels(benchmark_df)
         pred_label_col = "predictor_display" if "predictor_display" in df_enriched.columns else "predictor_name"
         cohort_label_col = "cohort_display" if "cohort_display" in df_enriched.columns else "cohort_id"
-        metric_title = "ROC-AUC" if metric.lower() == "roc_auc" else "PR-AUC"
+        metric_label_map: dict[str, tuple[str, list[float]]] = {
+            "roc_auc": ("ROC-AUC", [0.0, 1.0]),
+            "pr_auc": ("PR-AUC", [0.0, 1.0]),
+            "mcc": ("MCC", [-0.5, 1.0]),
+            "f2_score": ("F2 Score", [0.0, 1.0]),
+            "recall": ("Recall", [0.0, 1.0]),
+            "precision": ("Precision", [0.0, 1.0]),
+            "accuracy": ("Accuracy", [0.0, 1.0]),
+            "brier_score": ("Brier Score (Lower = Better)", [0.0, 0.5]),
+        }
+        metric_title, y_domain = metric_label_map.get(metric.lower(), (metric.replace("_", " ").title(), [0.0, 1.0]))
+        x_sort = "y" if metric.lower() == "brier_score" else "-y"
 
         chart = (
             alt.Chart(df_enriched)
             .mark_bar()
             .encode(
-                x=alt.X(f"{pred_label_col}:N", title="Predictor / Biomarker", sort="-y", axis=alt.Axis(labelLimit=300, labelAngle=-45)),
-                y=alt.Y(f"{metric}:Q", title=metric_title, scale=alt.Scale(domain=[0, 1])),
+                x=alt.X(f"{pred_label_col}:N", title="Predictor / Biomarker", sort=x_sort, axis=alt.Axis(labelLimit=300, labelAngle=-45)),
+                y=alt.Y(f"{metric}:Q", title=metric_title, scale=alt.Scale(domain=y_domain, clamp=True)),
                 color=alt.Color("category:N", title="Category"),
                 column=alt.Column(f"{cohort_label_col}:N", title="Validation Cohort"),
                 tooltip=[cohort_label_col, pred_label_col, "category", metric],

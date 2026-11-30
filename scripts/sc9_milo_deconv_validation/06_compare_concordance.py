@@ -21,6 +21,11 @@ from pydantic import BaseModel, ConfigDict
 from returns.result import Failure, Result, Success
 from scipy import stats  # type: ignore[import-untyped]
 
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT / "packages" / "tme_response" / "src") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "packages" / "tme_response" / "src"))
+from tme_response.evaluation.pooling import compute_meta_analytic_auc
+
 
 class ConcordanceConfig(BaseModel):
     """Immutable configuration for benchmark compilation."""
@@ -96,11 +101,31 @@ def compile_benchmark_summary(config: ConcordanceConfig) -> Result[Path, str]:
             if sub_pan.height > 0 and "multivariate_auc" in sub_pan.columns
             else 0.5
         )
-        mean_cohort_auc = (
-            float(cohort_rows["multivariate_auc"].mean())
-            if cohort_rows.height > 0 and "multivariate_auc" in cohort_rows.columns
-            else 0.5
+        cohort_unique = (
+            cohort_rows.unique(subset=["stratum"], maintain_order=True)
+            if cohort_rows.height > 0
+            else cohort_rows
         )
+        if (
+            cohort_unique.height > 0
+            and "multivariate_auc" in cohort_unique.columns
+            and "multivariate_auc_ci_lower" in cohort_unique.columns
+            and "multivariate_auc_ci_upper" in cohort_unique.columns
+        ):
+            meta_coh = compute_meta_analytic_auc(
+                cohort_unique["multivariate_auc"].to_list(),
+                cohort_unique["multivariate_auc_ci_lower"].to_list(),
+                cohort_unique["multivariate_auc_ci_upper"].to_list(),
+            )
+            mean_cohort_auc = meta_coh["meta_auc_random"]
+            unweighted_cohort_auc = meta_coh["unweighted_mean"]
+        else:
+            mean_cohort_auc = (
+                float(cohort_unique["multivariate_auc"].mean())
+                if cohort_unique.height > 0 and "multivariate_auc" in cohort_unique.columns
+                else 0.5
+            )
+            unweighted_cohort_auc = mean_cohort_auc
         mean_univ_auc = float(sub_mel["auc"].mean()) if sub_mel.height > 0 else 0.5
 
         # Match metadata from metrics
@@ -176,6 +201,7 @@ def compile_benchmark_summary(config: ConcordanceConfig) -> Result[Path, str]:
                 "melanoma_multivariate_auc": mel_multi_auc,
                 "pancancer_multivariate_auc": pan_multi_auc,
                 "mean_cohort_multivariate_auc": mean_cohort_auc,
+                "unweighted_cohort_multivariate_auc": unweighted_cohort_auc,
                 "worst_cohort_multivariate_auc": worst_cohort_auc,
                 "mean_univariate_auc": mean_univ_auc,
                 "n_datasets": n_datasets,

@@ -9,7 +9,7 @@ from returns.result import Failure, Result, Success
 
 from ..schemas import CohortPredictabilityResult
 
-UNIVERSAL_RNA_PREDICTORS = (
+UNIVERSAL_RNA_PREDICTORS: tuple[str, ...] = (
     "CYT",
     "GEP",
     "IMPRES",
@@ -17,6 +17,17 @@ UNIVERSAL_RNA_PREDICTORS = (
     "CXCL9",
     "CD8A",
     "TIDE",
+    "MCP_CD8_T_cells",
+)
+
+CANONICAL_UNIVERSAL_RNA_PREDICTORS: tuple[str, ...] = (
+    "CYT",
+    "Ayers_GEP",
+    "IMPRES",
+    "IPRES_Inverted",
+    "Gene_CXCL9",
+    "Gene_CD8A",
+    "TIDE_Inverted",
     "MCP_CD8_T_cells",
 )
 
@@ -66,13 +77,17 @@ def compute_cohort_predictability(
         n_resp = int(sub_df["n_responders"][0])
         prev = float(sub_df["baseline_prevalence"][0])
 
-        # 1. Universal RNA predictors
+        # 1. Transcriptomic / RNA predictors (case-insensitive category matching + canonical IDs)
         has_category = "category" in sub_df.columns
+        all_universal_names = list({*UNIVERSAL_RNA_PREDICTORS, *CANONICAL_UNIVERSAL_RNA_PREDICTORS})
+        norm_cat_expr = (
+            pl.col("category").cast(pl.String).str.to_lowercase().str.replace_all(" ", "_").str.replace_all("-", "_")
+        )
         pred_filter = (
-            pl.col("predictor_name").is_in(list(UNIVERSAL_RNA_PREDICTORS))
-            | pl.col("category").is_in(["signature", "cell_deconvolution", "systems_model"])
+            pl.col("predictor_name").is_in(all_universal_names)
+            | norm_cat_expr.is_in(["signature", "cell_deconvolution", "systems_model", "single_gene"])
             if has_category
-            else pl.col("predictor_name").is_in(list(UNIVERSAL_RNA_PREDICTORS))
+            else pl.col("predictor_name").is_in(all_universal_names)
         )
         rna_sub = sub_df.filter(pred_filter)
         if not rna_sub.is_empty():

@@ -241,14 +241,15 @@ def create_dca_net_benefit_chart(
         model_strategies = [s for s in strategies if s not in ("Treat All", "Treat None")]
 
         # Determine y scale range
-        max_nb = float(mapped_dca["net_benefit"].max())
+        raw_max_nb = mapped_dca["net_benefit"].cast(pl.Float64).max()
+        max_nb = float(str(raw_max_nb)) if raw_max_nb is not None else 0.35
         y_max = max(0.40, round(max_nb + 0.05, 2))
 
         # Model lines
         model_df = mapped_dca.filter(pl.col("strategy_display").is_in(model_strategies))
         model_lines = (
             alt.Chart(model_df)
-            .mark_line(strokeWidth=2.2)
+            .mark_line(strokeWidth=2.2, clip=True)
             .encode(
                 x=alt.X(
                     "threshold:Q",
@@ -280,7 +281,7 @@ def create_dca_net_benefit_chart(
         treat_all_df = mapped_dca.filter(pl.col("strategy_display") == "Treat All")
         treat_all_line = (
             alt.Chart(treat_all_df)
-            .mark_line(strokeWidth=1.8, strokeDash=[5, 5], color="#6b7280")
+            .mark_line(strokeWidth=1.8, strokeDash=[5, 5], color="#6b7280", clip=True)
             .encode(
                 x="threshold:Q",
                 y="net_benefit:Q",

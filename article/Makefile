@@ -5,9 +5,10 @@ ROOT_DIR := ..
 OUTPUT_DIR := $(ROOT_DIR)/output
 RESULTS_DIR := $(ROOT_DIR)/results
 
-# Use rsvg-convert (fastest, high quality) with fallback to ImageMagick
+# Use rsvg-convert (fastest, high quality) with fallback to ImageMagick or vl-convert-python
 RSVG := $(shell which rsvg-convert 2>/dev/null)
 MAGICK := $(shell which magick 2>/dev/null || which convert 2>/dev/null)
+VL_PYTHON := $(shell [ -x "$(ROOT_DIR)/.venv/bin/python" ] && echo "$(ROOT_DIR)/.venv/bin/python" || which python3 2>/dev/null)
 
 define convert_svg
 	@if [ ! -f $(2) ] || [ $(1) -nt $(2) ]; then \
@@ -16,8 +17,10 @@ define convert_svg
 			$(RSVG) -d 300 -p 300 -b white -f png $(1) -o $(2); \
 		elif [ -n "$(MAGICK)" ]; then \
 			$(MAGICK) -density 300 $(1) -background white -flatten $(2); \
+		elif [ -n "$(VL_PYTHON)" ]; then \
+			$(VL_PYTHON) -c 'import pathlib, vl_convert as vlc; pathlib.Path("$(2)").write_bytes(vlc.svg_to_png(pathlib.Path("$(1)").read_text(), scale=3.125))'; \
 		else \
-			echo "Error: Neither rsvg-convert nor ImageMagick found for SVG conversion" && exit 1; \
+			echo "Error: Neither rsvg-convert, ImageMagick, nor vl_convert found for SVG conversion" && exit 1; \
 		fi; \
 	fi
 endef
@@ -38,6 +41,7 @@ convert-figures:
 	         figures/immune-subsets \
 	         figures/signatures \
 	         figures/milo-deconv \
+	         figures/sc9-milo-deconv \
 	         figures/coulton-tam \
 	         figures/pan-cancer-atlases \
 	         figures/stability-selection
@@ -99,6 +103,13 @@ convert-figures:
 	$(call convert_svg,$(OUTPUT_DIR)/manuscript_pipeline/4l_plot_deconv_approaches_supplementary/supp_fig_deconv_approaches_head_to_head_comparison.svg,figures/milo-deconv/supp_fig_deconv_approaches_head_to_head_comparison.png)
 	$(call convert_svg,$(OUTPUT_DIR)/manuscript_pipeline/4l_plot_deconv_approaches_supplementary/supp_fig_deconv_gene_selection_mechanisms.svg,figures/milo-deconv/supp_fig_deconv_gene_selection_mechanisms.png)
 	@echo "Converting Milo DA vs. Deconvolution SVGs to high-resolution PNGs..."
+	@cp $(RESULTS_DIR)/sc9_milo_deconv_validation/fig_sc9_resolution_states_datasets_summary.svg figures/sc9-milo-deconv/
+	$(call convert_svg,$(RESULTS_DIR)/sc9_milo_deconv_validation/fig_sc9_resolution_states_datasets_summary.svg,figures/sc9-milo-deconv/fig_sc9_resolution_states_datasets_summary.png)
+	$(call convert_svg,$(RESULTS_DIR)/sc9_milo_deconv_validation/fig1_predictive_capacity_benchmark.svg,figures/sc9-milo-deconv/fig1_predictive_capacity_benchmark.png)
+	$(call convert_svg,$(RESULTS_DIR)/sc9_milo_deconv_validation/fig2_signature_collinearity_benchmark.svg,figures/sc9-milo-deconv/fig2_signature_collinearity_benchmark.png)
+	$(call convert_svg,$(RESULTS_DIR)/sc9_milo_deconv_validation/fig3_reference_selection_decision_framework.svg,figures/sc9-milo-deconv/fig3_reference_selection_decision_framework.png)
+	$(call convert_svg,$(RESULTS_DIR)/sc9_milo_deconv_validation/fig4_winning_classifier_biomarker_drivers.svg,figures/sc9-milo-deconv/fig4_winning_classifier_biomarker_drivers.png)
+	$(call convert_svg,$(RESULTS_DIR)/sc9_milo_deconv_validation/fig5_selected_cohort_auc_and_marginal_gain.svg,figures/sc9-milo-deconv/fig5_selected_cohort_auc_and_marginal_gain.png)
 	$(call convert_svg,$(RESULTS_DIR)/sade_feldman_deconv_validation/sade_feldman_self_concordance.svg,figures/milo-deconv/sade_feldman_self_concordance.png)
 	$(call convert_svg,$(OUTPUT_DIR)/manuscript_pipeline/4d1_plot_sf_multires_validation_figures/fig1_predictive_capacity_benchmark.svg,figures/milo-deconv/fig1_predictive_capacity_benchmark.png)
 	$(call convert_svg,$(OUTPUT_DIR)/manuscript_pipeline/4d2_plot_cohort_auc_reference_selection/fig1_selected_cohort_auc_and_marginal_gain.svg,figures/milo-deconv/fig1_selected_cohort_auc_and_marginal_gain.png)

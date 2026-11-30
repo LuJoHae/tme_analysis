@@ -96,8 +96,13 @@ def plot_baseline_figures(
     """Generate and export baseline discrimination heatmaps, forest plots, and bar charts."""
     print("\n--- Generating Publication Vector Figures (SVG) ---")
 
+    has_loco = (
+        "pooling_strategy" in results_df.columns
+        and "loco_standardized" in results_df["pooling_strategy"].cast(pl.String).to_list()
+    )
+    pool_strategy = "loco_standardized" if has_loco else "standardized"
     primary_display_df = results_df.filter(
-        pl.col("pooling_strategy").is_in(["cohort", "standardized"])
+        pl.col("pooling_strategy").is_in(["cohort", pool_strategy])
     )
     pre_std_primary = primary_display_df.filter(
         (pl.col("time_stratum") == "Pre") & (pl.col("response_stratum") == "Standard")
@@ -182,28 +187,40 @@ def plot_baseline_figures(
     for df_sub, metric, title, subtitle, filename, label in heatmap_specs:
         if not df_sub.is_empty():
             _export_svg(
-                create_auc_heatmap(df_sub, metric=metric, title=title, subtitle=subtitle),
+                create_auc_heatmap(
+                    df_sub,
+                    metric=metric,
+                    title=title,
+                    subtitle=subtitle,
+                    show_cancer_groups=True,
+                ),
                 output_dir / filename,
                 label,
                 target_width_mm=180.0,
-                min_font_size=10.0,
+                min_font_size=11.0,
             )
 
-    if not pre_std_primary.is_empty():
+    pre_std_indiv = pre_std_primary.filter(
+        (pl.col("pooling_strategy") == "cohort")
+        & (~pl.col("cohort_id").str.ends_with("-Combined"))
+    )
+    forest_source_df = pre_std_indiv if not pre_std_indiv.is_empty() else pre_std_primary
+
+    if not forest_source_df.is_empty():
         _export_svg(
             create_summary_forest_plot(
-                pre_std_primary,
+                forest_source_df,
                 metric="roc_auc",
-                title="Cross-Cohort Predictor Performance (Mean ROC-AUC ± 95% CI)",
+                title="Cross-Cohort LOCO Predictor Performance (Meta-Analytic ROC-AUC ± 95% CI)",
             ),
             output_dir / "fig_forest_summary_pre_standard.svg",
             "Predictor ROC-AUC forest plot",
         )
         _export_svg(
             create_summary_forest_plot(
-                pre_std_primary,
+                forest_source_df,
                 metric="pr_auc",
-                title="Cross-Cohort Predictor Performance (Mean PR-AUC ± 95% CI)",
+                title="Cross-Cohort LOCO Predictor Performance (Meta-Analytic PR-AUC ± 95% CI)",
             ),
             output_dir / "fig_forest_summary_prauc_pre_standard.svg",
             "Predictor PR-AUC forest plot",
@@ -213,7 +230,7 @@ def plot_baseline_figures(
         pred_pre_std = predictability_df.filter(
             (pl.col("time_stratum") == "Pre")
             & (pl.col("response_stratum") == "Standard")
-            & (pl.col("pooling_strategy").is_in(["cohort", "standardized"]))
+            & (pl.col("pooling_strategy").is_in(["cohort", "loco_standardized", "holdout_standardized", "standardized"]))
         )
         if not pred_pre_std.is_empty():
             _export_svg(
@@ -228,7 +245,7 @@ def plot_baseline_figures(
     pre_std_all_pools = results_df.filter(
         (pl.col("time_stratum") == "Pre")
         & (pl.col("response_stratum") == "Standard")
-        & (pl.col("pooling_strategy").is_in(["raw", "standardized"]))
+        & (pl.col("pooling_strategy").is_in(["raw", "loco_standardized", "holdout_standardized", "standardized"]))
     )
     if not pre_std_all_pools.is_empty():
         _export_svg(
