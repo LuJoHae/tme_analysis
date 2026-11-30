@@ -218,12 +218,15 @@ def test_unknown_classifier_and_missing_deconv_fail_cleanly() -> None:
     cat_df = build_catalog_dataframe(Nothing)
     assert cat_df.height == 112  # 31 comparators + 27 L2 + 27 ElasticNet + 27 RF
     assert int(cat_df["in_simple_competitors"].sum()) == len(DEFAULT_SIMPLE_COMPETITORS)
-    assert set(cat_df["weight_learner"].unique().to_list()) == {
-        "fixed",
-        "l2_ridge",
-        "elasticnet",
-        "random_forest",
-    }
+    assert "weight_learner" not in cat_df.columns
+    assert cat_df.columns == [
+        "predictor_name",
+        "display_label",
+        "category",
+        "modality",
+        "n_required_genes",
+        "in_simple_competitors",
+    ]
     # Every single display label across all 112 classifiers must have zero underscores
     for clf in build_full_classifier_catalog(Nothing):
         lbl = get_predictor_display_label(clf.predictor_name)
@@ -430,6 +433,21 @@ def test_one_vs_simple_competitors_and_holdout_cli(tmp_path: Path) -> None:
     )
     assert isinstance(ho_res, Success)
     assert (ho_dir / "benchmark_metrics_holdout.parquet").exists()
+
+    # Holdout mode without holdout_test_cohorts must fail before creating output_dir
+    ho_missing_dir = tmp_path / "holdout_missing"
+    ho_missing_res = execute_benchmark_cli(
+        RunBenchmarkCliConfig(
+            preset="simple_competitors",
+            eval_mode="holdout",
+            output_dir=ho_missing_dir,
+        ),
+        cohorts[:2],
+        build_simple_competitor_classifiers(),
+        holdout_test_cohorts=Nothing,
+    )
+    assert isinstance(ho_missing_res, Failure)
+    assert not ho_missing_dir.exists()
 
 
 @settings(max_examples=40, deadline=None)
