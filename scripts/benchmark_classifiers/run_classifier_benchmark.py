@@ -15,7 +15,7 @@ import argparse
 import os
 import sys
 from pathlib import Path
-from typing import Final, Literal, Mapping, Sequence
+from typing import Final, Literal, Mapping, Sequence, assert_never
 
 import polars as pl
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
@@ -34,8 +34,6 @@ for _extra_path in (
 from tme_datasets.paths import find_repo_root
 from tme_response import (
     CLASSIFIER_PRESETS,
-    DECONV_HYBRID_PREDICTOR_ID,
-    DECONV_PREDICTOR_ID,
     DECONV_PREDICTOR_NAMES,
     DECONV_PRESETS,
     DEFAULT_IATLAS_COHORTS,
@@ -95,16 +93,20 @@ class RunBenchmarkCliConfig(BaseModel):
     perturbation_bootstrap: int = 200
 
 
+def _has_meta42_deconv_files(cand: Path) -> bool:
+    phi_3b = cand.parent / "3b_pan_cohort_unified_deconv_benchmark" / "unified_reference_phi_meta.parquet"
+    frac_3c = cand / "fractions" / "raw_instaprism_Consensus-Meta42_on_PanCancer-Combined.parquet"
+    return phi_3b.exists() or frac_3c.exists()
+
+
 def resolve_meta42_deconv_dir(explicit: Maybe[Path], repo_root: Path) -> Result[Path, str]:
     """Locate Consensus-Meta42 single-cell deconvolution reference resources without silent path fallbacks."""
     match explicit:
         case Some(exp_path):
             resolved_exp = exp_path if exp_path.is_absolute() else repo_root / exp_path
-            phi_3b = resolved_exp.parent / "3b_pan_cohort_unified_deconv_benchmark" / "unified_reference_phi_meta.parquet"
-            frac_3c = resolved_exp / "fractions" / "raw_instaprism_Consensus-Meta42_on_PanCancer-Combined.parquet"
             return (
                 Success(resolved_exp)
-                if (phi_3b.exists() or frac_3c.exists())
+                if _has_meta42_deconv_files(resolved_exp)
                 else Failure(f"Consensus-Meta42 deconvolution resources were not found at explicit path '{resolved_exp}'.")
             )
         case _:
@@ -122,9 +124,7 @@ def resolve_meta42_deconv_dir(explicit: Maybe[Path], repo_root: Path) -> Result[
         Path("/storage/halu/data/output/manuscript_pipeline/3c_iatlas_instaprism_milopy_benchmark"),
     ]
     for cand in candidates:
-        phi_3b = cand.parent / "3b_pan_cohort_unified_deconv_benchmark" / "unified_reference_phi_meta.parquet"
-        frac_3c = cand / "fractions" / "raw_instaprism_Consensus-Meta42_on_PanCancer-Combined.parquet"
-        if phi_3b.exists() or frac_3c.exists():
+        if _has_meta42_deconv_files(cand):
             return Success(cand)
     return Failure("Consensus-Meta42 deconvolution resources were not found on disk.")
 
@@ -142,16 +142,6 @@ def load_optional_deconv_resources(
     )
 
 
-def _infer_weight_learner(predictor_name: str) -> str:
-    if predictor_name.startswith("ElasticNet_"):
-        return "elasticnet"
-    if predictor_name.startswith("RF_"):
-        return "random_forest"
-    if predictor_name.startswith("Supervised_") or predictor_name in (DECONV_PREDICTOR_ID, DECONV_HYBRID_PREDICTOR_ID):
-        return "l2_ridge"
-    return "fixed"
-
-
 def build_catalog_dataframe(
     deconv_resources: Maybe[DeconvClassifierResources] = Nothing,
 ) -> pl.DataFrame:
@@ -162,7 +152,6 @@ def build_catalog_dataframe(
         {
             "predictor_name": clf.predictor_name,
             "display_label": get_predictor_display_label(clf.predictor_name),
-            "weight_learner": _infer_weight_learner(clf.predictor_name),
             "category": clf.category.value,
             "modality": clf.required_modality,
             "n_required_genes": len(clf.required_genes),
@@ -244,44 +233,45 @@ def load_trimmed_cohorts(
     return tuple(loaded)
 
 
+_LEADERBOARD_MEAN_COLS: Final[tuple[str, ...]] = (
+    "roc_mean",
+    "pr_mean",
+    "mcc_mean",
+    "f2_mean",
+    "recall_mean",
+    "precision_mean",
+    "accuracy_mean",
+    "brier_mean",
+)
+
+
 def format_leaderboard_summary(metrics_df: pl.DataFrame) -> Result[pl.DataFrame, str]:
     """Compute a concise ranked cross-cohort leaderboard across all 8 evaluation metrics."""
     pre_std = metrics_df.filter(
         (pl.col("time_stratum") == "Pre") & (pl.col("response_stratum") == "Standard")
     )
     source_df = pre_std if not pre_std.is_empty() else metrics_df
+    ordered_cols = ("predictor_name", "predictor_display", *_LEADERBOARD_MEAN_COLS, "n_cohorts")
     return summarize_cross_cohort_metrics(with_display_labels(source_df), method="random_effects").map(
-        lambda df: df.select([
-            c
-            for c in (
-                "predictor_name",
-                "predictor_display",
-                "roc_mean",
-                "pr_mean",
-                "mcc_mean",
-                "f2_mean",
-                "recall_mean",
-                "precision_mean",
-                "accuracy_mean",
-                "brier_mean",
-                "n_cohorts",
-            )
-            if c in df.columns
-        ]).with_columns([
-            pl.col(col).round(3)
-            for col in (
-                "roc_mean",
-                "pr_mean",
-                "mcc_mean",
-                "f2_mean",
-                "recall_mean",
-                "precision_mean",
-                "accuracy_mean",
-                "brier_mean",
-            )
-            if col in df.columns
+        lambda df: df.select([c for c in ordered_cols if c in df.columns]).with_columns([
+            pl.col(col).round(3) for col in _LEADERBOARD_MEAN_COLS if col in df.columns
         ])
     )
+
+
+def _write_parquet_and_csv(
+    df: pl.DataFrame,
+    output_dir: Path,
+    stem: str,
+    detail: str = "",
+) -> Path:
+    """Persist a Polars DataFrame as paired `.parquet` and `.csv` artifacts and log the path."""
+    pq_path = output_dir / f"{stem}.parquet"
+    df.write_parquet(pq_path)
+    df.write_csv(output_dir / f"{stem}.csv")
+    suffix_note = f" ({detail})" if detail else ""
+    print(f"Saved: {pq_path}{suffix_note}", flush=True)
+    return pq_path
 
 
 def _export_suite_artifacts(
@@ -293,39 +283,39 @@ def _export_suite_artifacts(
     include_survival_dca: bool,
 ) -> tuple[Path, ...]:
     """Write benchmark metrics, meta-analytic summaries, predictability, and survival/DCA tables."""
-    saved: list[Path] = []
-    pq_path = output_dir / f"benchmark_metrics{suffix}.parquet"
-    csv_path = output_dir / f"benchmark_metrics{suffix}.csv"
-    suite.metrics_df.write_parquet(pq_path)
-    suite.metrics_df.write_csv(csv_path)
-    saved.append(pq_path)
-    print(f"Saved: {pq_path} ({len(suite.metrics_df)} evaluation rows)", flush=True)
+    saved: list[Path] = [
+        _write_parquet_and_csv(
+            suite.metrics_df,
+            output_dir,
+            f"benchmark_metrics{suffix}",
+            f"{len(suite.metrics_df)} evaluation rows",
+        )
+    ]
+    leaderboard_res = format_leaderboard_summary(suite.metrics_df)
 
     match suite.meta_summary_df:
         case Some(meta_df):
-            meta_pq = output_dir / f"meta_analytic_summary{suffix}.parquet"
-            meta_df.write_parquet(meta_pq)
-            meta_df.write_csv(output_dir / f"meta_analytic_summary{suffix}.csv")
-            saved.append(meta_pq)
-            print(f"Saved: {meta_pq} ({len(meta_df)} predictors)", flush=True)
+            saved.append(
+                _write_parquet_and_csv(
+                    meta_df,
+                    output_dir,
+                    f"meta_analytic_summary{suffix}",
+                    f"{len(meta_df)} predictors",
+                )
+            )
         case _:
-            match format_leaderboard_summary(suite.metrics_df):
+            match leaderboard_res:
                 case Success(fallback_meta):
-                    meta_pq = output_dir / f"meta_analytic_summary{suffix}.parquet"
-                    fallback_meta.write_parquet(meta_pq)
-                    fallback_meta.write_csv(output_dir / f"meta_analytic_summary{suffix}.csv")
-                    saved.append(meta_pq)
+                    saved.append(
+                        _write_parquet_and_csv(fallback_meta, output_dir, f"meta_analytic_summary{suffix}")
+                    )
                 case Failure(_):
                     pass
 
     if suffix == "":
         match suite.predictability_df:
             case Some(pred_df):
-                pred_pq = output_dir / "cohort_predictability_metrics.parquet"
-                pred_df.write_parquet(pred_pq)
-                pred_df.write_csv(output_dir / "cohort_predictability_metrics.csv")
-                saved.append(pred_pq)
-                print(f"Saved: {pred_pq}", flush=True)
+                saved.append(_write_parquet_and_csv(pred_df, output_dir, "cohort_predictability_metrics"))
             case _:
                 pass
 
@@ -343,19 +333,25 @@ def _export_suite_artifacts(
             n_bootstrap=500,
         )
         if not surv_df.is_empty():
-            surv_pq = output_dir / f"survival_benchmark_metrics{suffix}.parquet"
-            surv_df.write_parquet(surv_pq)
-            surv_df.write_csv(output_dir / f"survival_benchmark_metrics{suffix}.csv")
-            saved.append(surv_pq)
-            print(f"Saved: {surv_pq} ({len(surv_df)} survival records)", flush=True)
+            saved.append(
+                _write_parquet_and_csv(
+                    surv_df,
+                    output_dir,
+                    f"survival_benchmark_metrics{suffix}",
+                    f"{len(surv_df)} survival records",
+                )
+            )
         if not dca_df.is_empty():
-            dca_pq = output_dir / f"dca_benchmark_metrics{suffix}.parquet"
-            dca_df.write_parquet(dca_pq)
-            dca_df.write_csv(output_dir / f"dca_benchmark_metrics{suffix}.csv")
-            saved.append(dca_pq)
-            print(f"Saved: {dca_pq} ({len(dca_df)} DCA records)", flush=True)
+            saved.append(
+                _write_parquet_and_csv(
+                    dca_df,
+                    output_dir,
+                    f"dca_benchmark_metrics{suffix}",
+                    f"{len(dca_df)} DCA records",
+                )
+            )
 
-    match format_leaderboard_summary(suite.metrics_df):
+    match leaderboard_res:
         case Success(board_df):
             label = suffix.lstrip("_").upper() if suffix else "LOCO"
             print(f"\n--- Cross-Cohort Meta-Analytic Leaderboard ({label}) ---", flush=True)
@@ -365,6 +361,153 @@ def _export_suite_artifacts(
             pass
 
     return tuple(saved)
+
+
+class _SuiteRunSpec(BaseModel):
+    """Declarative specification for a single out-of-sample evaluation pass."""
+
+    model_config = ConfigDict(frozen=True, arbitrary_types_allowed=True)
+
+    label: str
+    mode: EvaluationMode
+    suffix: str
+    eval_cohort_map: Mapping[str, MultiOmicCohort]
+    holdout_test: Maybe[Sequence[MultiOmicCohort]] = Nothing
+    include_survival_dca: bool
+
+
+def _resolve_suite_specs(
+    config: RunBenchmarkCliConfig,
+    cohorts: Sequence[MultiOmicCohort],
+    holdout_test_cohorts: Maybe[Sequence[MultiOmicCohort]],
+) -> Result[tuple[_SuiteRunSpec, ...], str]:
+    """Declaratively map `config.eval_mode` into ordered `_SuiteRunSpec` items."""
+    cohort_map = {c.cohort_id: c for c in cohorts}
+    loco_spec = _SuiteRunSpec(
+        label="LOCO",
+        mode=EvaluationMode.LOCO,
+        suffix="",
+        eval_cohort_map=cohort_map,
+        include_survival_dca=config.include_survival_dca,
+    )
+    cv_spec = _SuiteRunSpec(
+        label="Repeated CV",
+        mode=EvaluationMode.REPEATED_CV,
+        suffix="_cv",
+        eval_cohort_map=cohort_map,
+        include_survival_dca=False,
+    )
+
+    match config.eval_mode:
+        case "holdout":
+            match holdout_test_cohorts:
+                case Some(te_seq) if len(te_seq) > 0:
+                    return Success((
+                        _SuiteRunSpec(
+                            label="Holdout",
+                            mode=EvaluationMode.HOLDOUT,
+                            suffix="_holdout",
+                            eval_cohort_map={c.cohort_id: c for c in te_seq},
+                            holdout_test=Some(te_seq),
+                            include_survival_dca=config.include_survival_dca,
+                        ),
+                    ))
+                case _:
+                    return Failure("Holdout mode requires non-empty `--test-cohorts` disjoint from `--cohorts`.")
+        case "loco":
+            return Success((loco_spec,))
+        case "repeated_cv":
+            return Success((cv_spec,))
+        case "both":
+            return Success((loco_spec, cv_spec))
+        case _ as unreachable:
+            assert_never(unreachable)
+
+
+def _run_and_export_suite(
+    spec: _SuiteRunSpec,
+    config: RunBenchmarkCliConfig,
+    cohorts: Sequence[MultiOmicCohort],
+    classifiers: Sequence[BiomarkerClassifier],
+    stratum_cfg: StratumFilterConfig,
+) -> Result[tuple[Path, ...], str]:
+    """Execute one `_SuiteRunSpec` and persist its output tables."""
+    bench_cfg = BenchmarkConfig(
+        mode=spec.mode,
+        n_bootstrap=config.n_bootstrap,
+        cv_folds=config.cv_folds,
+        cv_repeats=config.cv_repeats,
+        enable_combined_pools=config.enable_combined_pools,
+        common_sample_intersection=config.common_sample_intersection,
+    )
+    return (
+        run_multi_stratum_benchmark(
+            raw_cohorts=cohorts,
+            classifiers=classifiers,
+            config=bench_cfg,
+            stratum_config=stratum_cfg,
+            holdout_test_cohorts=spec.holdout_test,
+            verbose=True,
+        )
+        .alt(lambda err: f"{spec.label} benchmark failed: {err}")
+        .map(
+            lambda suite: _export_suite_artifacts(
+                suite,
+                raw_cohort_map=spec.eval_cohort_map,
+                output_dir=config.output_dir,
+                suffix=spec.suffix,
+                enable_combined_pools=config.enable_combined_pools,
+                include_survival_dca=spec.include_survival_dca,
+            )
+        )
+    )
+
+
+def _run_and_export_perturbations(
+    config: RunBenchmarkCliConfig,
+    cohorts: Sequence[MultiOmicCohort],
+    classifiers: Sequence[BiomarkerClassifier],
+) -> Result[tuple[Path, ...], str]:
+    """Run optional `Pre_Standard` LOCO perturbation sweeps and persist resilience tables."""
+    sliced_pre = slice_cohorts_by_strata(
+        cohorts,
+        config=StratumFilterConfig(
+            min_samples=config.min_samples,
+            min_class_samples=config.min_class_samples,
+            selected_strata=Some(("Pre_Standard",)),
+        ),
+    ).get("Pre_Standard", ())
+    if len(sliced_pre) < 2:
+        return Success(())
+
+    def _save_perturbation_outputs(pert_df: pl.DataFrame) -> tuple[Path, ...]:
+        saved: list[Path] = [
+            _write_parquet_and_csv(
+                pert_df,
+                config.output_dir,
+                "perturbation_benchmark_metrics",
+                f"{len(pert_df)} perturbation records",
+            )
+        ]
+        match compute_perturbation_resilience(pert_df):
+            case Success(resil_df):
+                saved.append(
+                    _write_parquet_and_csv(resil_df, config.output_dir, "perturbation_resilience_metrics")
+                )
+            case _:
+                pass
+        return tuple(saved)
+
+    return (
+        run_loco_perturbation_benchmark(
+            cohorts=sliced_pre,
+            classifiers=classifiers,
+            sweep_config=Nothing,
+            n_bootstrap=config.perturbation_bootstrap,
+        )
+        .alt(lambda err: f"LOCO perturbation sweep failed: {err}")
+        .map(_save_perturbation_outputs)
+    )
 
 
 def execute_benchmark_cli(
@@ -379,136 +522,33 @@ def execute_benchmark_cli(
     if not classifiers:
         return Failure("No classifiers selected for evaluation.")
 
+    match _resolve_suite_specs(config, cohorts, holdout_test_cohorts):
+        case Failure(spec_err):
+            return Failure(spec_err)
+        case Success(suite_specs):
+            pass
+
     config.output_dir.mkdir(parents=True, exist_ok=True)
     stratum_cfg = StratumFilterConfig(
         min_samples=config.min_samples,
         min_class_samples=config.min_class_samples,
         selected_strata=config.selected_strata,
     )
-    cohort_map = {c.cohort_id: c for c in cohorts}
     saved_paths: list[Path] = []
 
-    if config.eval_mode == "holdout":
-        match holdout_test_cohorts:
-            case Some(te_seq) if len(te_seq) > 0:
-                te_map = {c.cohort_id: c for c in te_seq}
-                holdout_cfg = BenchmarkConfig(
-                    mode=EvaluationMode.HOLDOUT,
-                    n_bootstrap=config.n_bootstrap,
-                    enable_combined_pools=config.enable_combined_pools,
-                    common_sample_intersection=config.common_sample_intersection,
-                )
-                return run_multi_stratum_benchmark(
-                    raw_cohorts=cohorts,
-                    classifiers=classifiers,
-                    config=holdout_cfg,
-                    stratum_config=stratum_cfg,
-                    holdout_test_cohorts=Some(te_seq),
-                    verbose=True,
-                ).map(
-                    lambda suite: _export_suite_artifacts(
-                        suite,
-                        raw_cohort_map=te_map,
-                        output_dir=config.output_dir,
-                        suffix="_holdout",
-                        enable_combined_pools=config.enable_combined_pools,
-                        include_survival_dca=config.include_survival_dca,
-                    )
-                )
-            case _:
-                return Failure("Holdout mode requires non-empty `--test-cohorts` disjoint from `--cohorts`.")
-
-    if config.eval_mode in ("both", "loco"):
-        loco_cfg = BenchmarkConfig(
-            mode=EvaluationMode.LOCO,
-            n_bootstrap=config.n_bootstrap,
-            enable_combined_pools=config.enable_combined_pools,
-            common_sample_intersection=config.common_sample_intersection,
-        )
-        match run_multi_stratum_benchmark(
-            raw_cohorts=cohorts,
-            classifiers=classifiers,
-            config=loco_cfg,
-            stratum_config=stratum_cfg,
-            verbose=True,
-        ):
+    for spec in suite_specs:
+        match _run_and_export_suite(spec, config, cohorts, classifiers, stratum_cfg):
             case Failure(err):
-                return Failure(f"LOCO benchmark failed: {err}")
-            case Success(loco_suite):
-                saved_paths.extend(
-                    _export_suite_artifacts(
-                        loco_suite,
-                        raw_cohort_map=cohort_map,
-                        output_dir=config.output_dir,
-                        suffix="",
-                        enable_combined_pools=config.enable_combined_pools,
-                        include_survival_dca=config.include_survival_dca,
-                    )
-                )
+                return Failure(err)
+            case Success(paths):
+                saved_paths.extend(paths)
 
-    if config.eval_mode in ("both", "repeated_cv"):
-        cv_cfg = BenchmarkConfig(
-            mode=EvaluationMode.REPEATED_CV,
-            n_bootstrap=config.n_bootstrap,
-            cv_folds=config.cv_folds,
-            cv_repeats=config.cv_repeats,
-            enable_combined_pools=config.enable_combined_pools,
-            common_sample_intersection=config.common_sample_intersection,
-        )
-        match run_multi_stratum_benchmark(
-            raw_cohorts=cohorts,
-            classifiers=classifiers,
-            config=cv_cfg,
-            stratum_config=stratum_cfg,
-            verbose=True,
-        ):
-            case Failure(err):
-                return Failure(f"Repeated CV benchmark failed: {err}")
-            case Success(cv_suite):
-                saved_paths.extend(
-                    _export_suite_artifacts(
-                        cv_suite,
-                        raw_cohort_map=cohort_map,
-                        output_dir=config.output_dir,
-                        suffix="_cv",
-                        enable_combined_pools=config.enable_combined_pools,
-                        include_survival_dca=False,
-                    )
-                )
-
-    if config.include_perturbations:
-        sliced_pre = slice_cohorts_by_strata(
-            cohorts,
-            config=StratumFilterConfig(
-                min_samples=config.min_samples,
-                min_class_samples=config.min_class_samples,
-                selected_strata=Some(("Pre_Standard",)),
-            ),
-        ).get("Pre_Standard", ())
-        if len(sliced_pre) >= 2:
-            match run_loco_perturbation_benchmark(
-                cohorts=sliced_pre,
-                classifiers=classifiers,
-                sweep_config=Nothing,
-                n_bootstrap=config.perturbation_bootstrap,
-            ):
-                case Success(pert_df):
-                    pert_pq = config.output_dir / "perturbation_benchmark_metrics.parquet"
-                    pert_df.write_parquet(pert_pq)
-                    pert_df.write_csv(config.output_dir / "perturbation_benchmark_metrics.csv")
-                    saved_paths.append(pert_pq)
-                    print(f"Saved: {pert_pq} ({len(pert_df)} perturbation records)", flush=True)
-                    match compute_perturbation_resilience(pert_df):
-                        case Success(resil_df):
-                            resil_pq = config.output_dir / "perturbation_resilience_metrics.parquet"
-                            resil_df.write_parquet(resil_pq)
-                            resil_df.write_csv(config.output_dir / "perturbation_resilience_metrics.csv")
-                            saved_paths.append(resil_pq)
-                            print(f"Saved: {resil_pq}", flush=True)
-                        case Failure(_):
-                            pass
-                case Failure(err):
-                    return Failure(f"LOCO perturbation sweep failed: {err}")
+    if config.include_perturbations and config.eval_mode != "holdout":
+        match _run_and_export_perturbations(config, cohorts, classifiers):
+            case Failure(pert_err):
+                return Failure(pert_err)
+            case Success(pert_paths):
+                saved_paths.extend(pert_paths)
 
     return Success(tuple(saved_paths))
 
