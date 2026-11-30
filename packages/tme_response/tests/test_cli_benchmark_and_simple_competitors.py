@@ -609,20 +609,8 @@ def test_random_gene_ml_classifiers_zero_peer_and_label_leakage() -> None:
     _check_peer_invariance()
 
 
-# ======================================================================================
-# [INTEGRATION STEP 10 — Mandatory Contract & Zero-Leakage Audit for a New Classifier]
-#
-# Every classifier integrated into `tme_response` (see `classifiers/example_classifier.py`)
-# should verify four properties before benchmarking:
-#   1. Catalog & display-label wiring (`resolve_classifier_selection` + zero '_' in label).
-#   2. Strict test-label blindness (flipping `response_binary` in `test_cohort` changes nothing).
-#   3. Single-patient vs. batch equivalence (predicting on 1 patient == predicting in a batch).
-#   4. Hypothesis peer-perturbation invariance (perturbing peers in `test_cohort` never alters
-#      patient `s0`'s `raw_score`, `score`, `probability`, or `binary_call`).
-# ======================================================================================
 def test_example_pytorch_classifier_integration_contract() -> None:
-    """Verify Steps 1..9 integration and zero-leakage invariants for `Example_PyTorch_Classifier`."""
-    # 1. Catalog lookup (`--classifier Example_PyTorch_Classifier --vs-simple`) & underscore-free label
+    """Verify catalog registration, display label, and zero-leakage invariants for `Example_PyTorch_Classifier`."""
     resolved = resolve_classifier_selection(
         target_names=(EXAMPLE_PYTORCH_PREDICTOR_ID,),
         include_simple_competitors=True,
@@ -644,7 +632,6 @@ def test_example_pytorch_classifier_integration_contract() -> None:
         assert tensor_param.device.type == "cpu"
         assert not tensor_param.requires_grad
 
-    # 2. Test-label blindness & 3. Single-patient vs. batch equivalence
     c3_flipped = MultiOmicCohort(
         cohort_id=c3_te.cohort_id,
         cancer_type=c3_te.cancer_type,
@@ -666,7 +653,6 @@ def test_example_pytorch_classifier_integration_contract() -> None:
         assert np.allclose(batch_df[col].to_numpy(), flipped_df[col].to_numpy(), atol=1e-12)
         assert np.allclose(p0_batch[col].to_numpy(), p0_single[col].to_numpy(), atol=1e-11)
 
-    # 4. Hypothesis adversarial peer-perturbation invariance
     @settings(max_examples=12, deadline=None)
     @given(peer_scale=st.floats(min_value=0.05, max_value=250.0, allow_nan=False, allow_infinity=False))
     def _check_example_peer_invariance(peer_scale: float) -> None:
