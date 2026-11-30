@@ -464,12 +464,11 @@ def test_property_cli_parsers_reject_invalid_inputs_without_silent_fallback(
     else:
         assert isinstance(preset_res, Failure)
 
-    valid_modes = {"both", "loco", "cv", "repeated_cv", "holdout"}
+    valid_modes = {"both", "loco", "repeated_cv", "holdout"}
     mode_res = parse_eval_mode(raw_mode)
     if raw_mode.strip() in valid_modes:
         assert isinstance(mode_res, Success)
-        expected_mode = "repeated_cv" if raw_mode.strip() == "cv" else raw_mode.strip()
-        assert mode_res.unwrap() == expected_mode
+        assert mode_res.unwrap() == raw_mode.strip()
     else:
         assert isinstance(mode_res, Failure)
 
@@ -479,6 +478,7 @@ def test_preset_single_source_of_truth_and_explicit_missing_deconv_failure(tmp_p
     assert CLASSIFIER_PRESETS == get_args(ClassifierPreset)
     assert "auto" not in CLASSIFIER_PRESETS
     assert isinstance(parse_preset("auto"), Failure)
+    assert isinstance(parse_eval_mode("cv"), Failure)
     assert isinstance(parse_eval_mode("invalid_mode"), Failure)
 
     parser = build_arg_parser()
