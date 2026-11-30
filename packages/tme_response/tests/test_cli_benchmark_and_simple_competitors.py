@@ -35,6 +35,7 @@ from tme_response import (
     DeconvClassifierResources,
     FittedClassifierArtifact,
     FittedElasticNetPanelModel,
+    FittedPyTorchState,
     FittedRandomForestPanelModel,
     FittedRandomGeneMLModel,
     MultiOmicCohort,
@@ -225,7 +226,7 @@ def test_unknown_classifier_and_missing_deconv_fail_cleanly() -> None:
     assert isinstance(preset_missing, Failure)
 
     cat_df = build_catalog_dataframe(Nothing)
-    assert cat_df.height == 116  # 31 comparators + 4 random-gene ML + 27 L2 + 27 ElasticNet + 27 RF
+    assert cat_df.height == 117  # 31 comparators + 5 random-gene ML + 27 L2 + 27 ElasticNet + 27 RF
     assert int(cat_df["in_simple_competitors"].sum()) == len(DEFAULT_SIMPLE_COMPETITORS)
     assert "weight_learner" not in cat_df.columns
     assert cat_df.columns == [
@@ -519,23 +520,24 @@ def test_preset_single_source_of_truth_and_explicit_missing_deconv_failure(tmp_p
 
 
 def test_random_gene_ml_classifiers_zero_peer_and_label_leakage() -> None:
-    """Verify RandomGenes LogReg, SVM, XGBoost, and MLP presets, disjoint 15-gene sets, and zero leakage."""
+    """Verify RandomGenes LogReg, SVM, XGBoost, MLP, and PyTorch presets, disjoint 15-gene sets, and zero leakage."""
     rg_only = resolve_classifier_selection(preset="random_gene_ml").unwrap()
     assert [c.predictor_name for c in rg_only] == [
         "RandomGenes_LogReg",
         "RandomGenes_SVM",
         "RandomGenes_XGBoost",
         "RandomGenes_MLP",
+        "RandomGenes_PyTorch",
     ]
     for clf in rg_only:
         assert len(clf.required_genes) == 15
-    assert len(collect_required_genes(rg_only)) == 60
+    assert len(collect_required_genes(rg_only)) == 75
 
     rg_vs_simple = resolve_classifier_selection(
         preset="random_gene_ml",
         include_simple_competitors=True,
     ).unwrap()
-    assert len(rg_vs_simple) == 4 + len(DEFAULT_SIMPLE_COMPETITORS)
+    assert len(rg_vs_simple) == 5 + len(DEFAULT_SIMPLE_COMPETITORS)
 
     c1, c2, c3_te = _make_synthetic_cohorts()
     all_genes = tuple(c for c in c1.expression_tpm.columns if c != "sample_id")
@@ -559,6 +561,11 @@ def test_random_gene_ml_classifiers_zero_peer_and_label_leakage() -> None:
     for clf in rg_only:
         art = clf.fit((c1, c2)).unwrap()
         assert isinstance(art.model_state, FittedRandomGeneMLModel)
+        if clf.predictor_name == "RandomGenes_PyTorch":
+            assert isinstance(art.model_state.estimator, FittedPyTorchState)
+            for tensor_param in art.model_state.estimator.state_dict_cpu.values():
+                assert tensor_param.device.type == "cpu"
+                assert not tensor_param.requires_grad
         full_pred = clf.predict(c3_te, art).unwrap().predictions
         flipped_pred = clf.predict(c3_flipped_labels, art).unwrap().predictions
         p_batch = full_pred.filter(pl.col("sample_id") == s0)
