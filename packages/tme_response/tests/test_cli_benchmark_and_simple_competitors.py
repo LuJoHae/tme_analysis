@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import get_args
 import xml.etree.ElementTree as ET
 import numpy as np
 import polars as pl
@@ -17,14 +18,20 @@ from scripts.benchmark_classifiers.plot_classifier_benchmark import (
 )
 from scripts.benchmark_classifiers.run_classifier_benchmark import (
     RunBenchmarkCliConfig,
+    build_arg_parser,
     build_catalog_dataframe,
     execute_benchmark_cli,
     format_leaderboard_summary,
+    parse_eval_mode,
+    parse_preset,
+    resolve_cli_classifiers,
 )
 from tme_response import (
+    CLASSIFIER_PRESETS,
     DEFAULT_SIMPLE_COMPETITORS,
     META42_STATE_COLS,
     BiomarkerClassifier,
+    ClassifierPreset,
     DeconvClassifierResources,
     FittedElasticNetPanelModel,
     FittedRandomForestPanelModel,
@@ -423,3 +430,60 @@ def test_one_vs_simple_competitors_and_holdout_cli(tmp_path: Path) -> None:
     )
     assert isinstance(ho_res, Success)
     assert (ho_dir / "benchmark_metrics_holdout.parquet").exists()
+
+
+@settings(max_examples=40, deadline=None)
+@given(raw_preset=st.text(), raw_mode=st.text())
+def test_property_cli_parsers_reject_invalid_inputs_without_silent_fallback(
+    raw_preset: str,
+    raw_mode: str,
+) -> None:
+    """Arbitrary invalid --preset and --eval-mode strings always return Failure without silent fallbacks."""
+    preset_res = parse_preset(raw_preset)
+    if raw_preset.strip() in CLASSIFIER_PRESETS:
+        assert isinstance(preset_res, Success)
+        assert preset_res.unwrap() == raw_preset.strip()
+    else:
+        assert isinstance(preset_res, Failure)
+
+    valid_modes = {"both", "loco", "cv", "repeated_cv", "holdout"}
+    mode_res = parse_eval_mode(raw_mode)
+    if raw_mode.strip() in valid_modes:
+        assert isinstance(mode_res, Success)
+        expected_mode = "repeated_cv" if raw_mode.strip() == "cv" else raw_mode.strip()
+        assert mode_res.unwrap() == expected_mode
+    else:
+        assert isinstance(mode_res, Failure)
+
+
+def test_preset_single_source_of_truth_and_explicit_missing_deconv_failure(tmp_path: Path) -> None:
+    """Verify CLASSIFIER_PRESETS DRY invariant, removal of 'auto', and explicit CLI failure without Meta42."""
+    assert CLASSIFIER_PRESETS == get_args(ClassifierPreset)
+    assert "auto" not in CLASSIFIER_PRESETS
+    assert isinstance(parse_preset("auto"), Failure)
+    assert isinstance(parse_eval_mode("invalid_mode"), Failure)
+
+    parser = build_arg_parser()
+    preset_action = next(a for a in parser._actions if "--preset" in a.option_strings)
+    assert tuple(preset_action.choices or ()) == CLASSIFIER_PRESETS
+    assert preset_action.default == "all_32"
+
+    missing_deconv_dir = tmp_path / "missing_meta42"
+    default_cfg = RunBenchmarkCliConfig(meta42_deconv_dir=Some(missing_deconv_dir))
+    assert default_cfg.preset == "all_32"
+
+    # Must fail explicitly instead of silently falling back to 'comparators' or /storage/halu/data
+    missing_res = resolve_cli_classifiers(default_cfg, tmp_path)
+    assert isinstance(missing_res, Failure)
+    assert "all_32" in missing_res.failure()
+    assert str(missing_deconv_dir) in missing_res.failure()
+
+    # Non-deconvolution --classifier must still resolve without probing missing Meta42 paths
+    explicit_clf_cfg = RunBenchmarkCliConfig(
+        target_classifiers=("Gene_CXCL9",),
+        meta42_deconv_dir=Some(missing_deconv_dir),
+    )
+    explicit_res = resolve_cli_classifiers(explicit_clf_cfg, tmp_path)
+    assert isinstance(explicit_res, Success)
+    assert [c.predictor_name for c in explicit_res.unwrap()] == ["Gene_CXCL9"]
+
