@@ -15,7 +15,7 @@ import argparse
 import os
 import sys
 from pathlib import Path
-from typing import Final, Literal, Mapping, Sequence, assert_never
+from typing import Final, Literal, Mapping, Sequence, assert_never, cast, get_args
 
 import polars as pl
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
@@ -64,6 +64,7 @@ from tme_response import (
 )
 
 CliEvalMode = Literal["both", "loco", "repeated_cv", "holdout"]
+CLI_EVAL_MODES: Final[tuple[CliEvalMode, ...]] = cast(tuple[CliEvalMode, ...], get_args(CliEvalMode))
 
 
 class RunBenchmarkCliConfig(BaseModel):
@@ -600,9 +601,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--eval-mode",
         type=str,
-        choices=["both", "loco", "cv", "repeated_cv", "holdout"],
+        choices=list(CLI_EVAL_MODES),
         default="both",
-        help="Out-of-sample protocol: 'loco', 'repeated_cv' (alias 'cv'), 'both' (default), or 'holdout'.",
+        help="Out-of-sample protocol: 'loco', 'repeated_cv', 'both' (default), or 'holdout'.",
     )
     parser.add_argument(
         "--cohorts",
@@ -703,13 +704,13 @@ _EVAL_MODE_ADAPTER: Final[TypeAdapter[CliEvalMode]] = TypeAdapter(CliEvalMode)
 
 
 def parse_eval_mode(raw: str) -> Result[CliEvalMode, str]:
-    """Validate `--eval-mode` without silent fallbacks, normalizing `'cv'` to `'repeated_cv'`."""
-    cleaned = "repeated_cv" if raw.strip() == "cv" else raw.strip()
+    """Validate `--eval-mode` against `CLI_EVAL_MODES` without silent fallbacks."""
+    cleaned = raw.strip()
     try:
         return Success(_EVAL_MODE_ADAPTER.validate_python(cleaned))
     except ValidationError:
         return Failure(
-            f"Invalid --eval-mode '{raw}'. Expected one of: both, loco, repeated_cv (or cv), holdout."
+            f"Invalid --eval-mode '{raw}'. Expected one of: {', '.join(CLI_EVAL_MODES)}."
         )
 
 
