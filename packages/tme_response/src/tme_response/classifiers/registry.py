@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Final, Literal, Sequence, assert_never
+from typing import Final, Literal, Sequence, assert_never, cast, get_args
 from returns.maybe import Maybe, Nothing, Some
 from returns.result import Failure, Result, Success
 
@@ -40,6 +40,27 @@ ClassifierPreset = Literal[
     "all_32",
     "all_47",
 ]
+
+CLASSIFIER_PRESETS: Final[tuple[ClassifierPreset, ...]] = cast(
+    tuple[ClassifierPreset, ...],
+    get_args(ClassifierPreset),
+)
+
+DECONV_PREDICTOR_NAMES: Final[frozenset[str]] = frozenset({
+    DECONV_PREDICTOR_ID,
+    DECONV_HYBRID_PREDICTOR_ID,
+    ELASTICNET_DECONV_ID,
+    RF_DECONV_ID,
+})
+
+DECONV_PRESETS: Final[frozenset[ClassifierPreset]] = frozenset({
+    "all_32",
+    "all_47",
+    "elasticnet_panels",
+    "rf_panels",
+    "all_weighted",
+    "paired_weighted",
+})
 
 DEFAULT_SIMPLE_COMPETITORS: Final[tuple[str, ...]] = (
     "TMB_Genomic",
@@ -143,27 +164,17 @@ def resolve_classifier_selection(
             *build_full_classifier_catalog(deconv_resources),
             *extra_classifiers,
         )
-        known_ids = frozenset(c.predictor_name for c in catalog) | {
-            DECONV_PREDICTOR_ID,
-            DECONV_HYBRID_PREDICTOR_ID,
-            ELASTICNET_DECONV_ID,
-            RF_DECONV_ID,
-        }
+        known_ids = frozenset(c.predictor_name for c in catalog) | DECONV_PREDICTOR_NAMES
         expanded_targets = (
             expand_with_weighted_variant_names(cleaned_targets, known_predictor_names=known_ids)
             if include_weighted_variants
             else cleaned_targets
         )
-        deconv_ids = {
-            DECONV_PREDICTOR_ID,
-            DECONV_HYBRID_PREDICTOR_ID,
-            ELASTICNET_DECONV_ID,
-            RF_DECONV_ID,
-        }
-        needs_deconv = [n for n in expanded_targets if n in deconv_ids]
+        needs_deconv = [n for n in expanded_targets if n in DECONV_PREDICTOR_NAMES]
         if needs_deconv and deconv_resources == Nothing:
             return Failure(
-                f"Classifier(s) {needs_deconv} require Stage 3b/3c Meta42 DeconvClassifierResources."
+                f"Classifier(s) {needs_deconv} require Consensus-Meta42 DeconvClassifierResources "
+                "(set TME_DATA_DIR or pass --meta42-deconv-dir)."
             )
         ordered_names = (
             (*expanded_targets, *(c for c in DEFAULT_SIMPLE_COMPETITORS if c not in expanded_targets))
@@ -228,13 +239,19 @@ def resolve_classifier_selection(
                 case Some(res):
                     base = build_all_32_classifiers(res)
                 case _:
-                    return Failure("Preset 'all_32' requires Stage 3b/3c DeconvClassifierResources.")
+                    return Failure(
+                        "Preset 'all_32' requires Consensus-Meta42 DeconvClassifierResources "
+                        "(set TME_DATA_DIR, pass --meta42-deconv-dir, or choose e.g. --preset comparators)."
+                    )
         case "all_47":
             match deconv_resources:
                 case Some(res):
                     base = build_all_47_classifiers(res)
                 case _:
-                    return Failure("Preset 'all_47' requires Stage 3b/3c DeconvClassifierResources.")
+                    return Failure(
+                        "Preset 'all_47' requires Consensus-Meta42 DeconvClassifierResources "
+                        "(set TME_DATA_DIR, pass --meta42-deconv-dir, or choose e.g. --preset comparators_and_supervised)."
+                    )
         case _ as unreachable:
             assert_never(unreachable)
 
