@@ -29,12 +29,15 @@ from scripts.benchmark_classifiers.run_classifier_benchmark import (
 from tme_response import (
     CLASSIFIER_PRESETS,
     DEFAULT_SIMPLE_COMPETITORS,
+    EXAMPLE_PYTORCH_GENES,
+    EXAMPLE_PYTORCH_PREDICTOR_ID,
     META42_STATE_COLS,
     BiomarkerClassifier,
     ClassifierPreset,
     DeconvClassifierResources,
     FittedClassifierArtifact,
     FittedElasticNetPanelModel,
+    FittedExamplePyTorchModel,
     FittedPyTorchState,
     FittedRandomForestPanelModel,
     FittedRandomGeneMLModel,
@@ -69,6 +72,7 @@ def _make_synthetic_cohorts() -> tuple[MultiOmicCohort, MultiOmicCohort, MultiOm
     genes = tuple(
         sorted(
             collect_required_genes((*clfs, *build_random_gene_ml_classifiers()))
+            | set(EXAMPLE_PYTORCH_GENES)
             | {"GZMA", "PRF1", "CXCL9", "CD8A", "CD274", "PDCD1", "B2M"}
         )
     )
@@ -226,7 +230,7 @@ def test_unknown_classifier_and_missing_deconv_fail_cleanly() -> None:
     assert isinstance(preset_missing, Failure)
 
     cat_df = build_catalog_dataframe(Nothing)
-    assert cat_df.height == 117  # 31 comparators + 5 random-gene ML + 27 L2 + 27 ElasticNet + 27 RF
+    assert cat_df.height == 118  # 31 comparators + 5 random-gene ML + 1 example PyTorch + 27 L2 + 27 ElasticNet + 27 RF
     assert int(cat_df["in_simple_competitors"].sum()) == len(DEFAULT_SIMPLE_COMPETITORS)
     assert "weight_learner" not in cat_df.columns
     assert cat_df.columns == [
@@ -603,5 +607,87 @@ def test_random_gene_ml_classifiers_zero_peer_and_label_leakage() -> None:
                 assert np.allclose(p0_ref[col].to_numpy(), p_pert[col].to_numpy(), atol=1e-11)
 
     _check_peer_invariance()
+
+
+# ======================================================================================
+# [INTEGRATION STEP 10 — Mandatory Contract & Zero-Leakage Audit for a New Classifier]
+#
+# Every classifier integrated into `tme_response` (see `classifiers/example_classifier.py`)
+# should verify four properties before benchmarking:
+#   1. Catalog & display-label wiring (`resolve_classifier_selection` + zero '_' in label).
+#   2. Strict test-label blindness (flipping `response_binary` in `test_cohort` changes nothing).
+#   3. Single-patient vs. batch equivalence (predicting on 1 patient == predicting in a batch).
+#   4. Hypothesis peer-perturbation invariance (perturbing peers in `test_cohort` never alters
+#      patient `s0`'s `raw_score`, `score`, `probability`, or `binary_call`).
+# ======================================================================================
+def test_example_pytorch_classifier_integration_contract() -> None:
+    """Verify Steps 1..9 integration and zero-leakage invariants for `Example_PyTorch_Classifier`."""
+    # 1. Catalog lookup (`--classifier Example_PyTorch_Classifier --vs-simple`) & underscore-free label
+    resolved = resolve_classifier_selection(
+        target_names=(EXAMPLE_PYTORCH_PREDICTOR_ID,),
+        include_simple_competitors=True,
+    ).unwrap()
+    assert resolved[0].predictor_name == EXAMPLE_PYTORCH_PREDICTOR_ID
+    assert len(resolved) == 1 + len(DEFAULT_SIMPLE_COMPETITORS)
+    assert "_" not in get_predictor_display_label(EXAMPLE_PYTORCH_PREDICTOR_ID)
+
+    example_clf = resolved[0]
+    c1, c2, c3_te = _make_synthetic_cohorts()
+    all_genes = tuple(c for c in c1.expression_tpm.columns if c != "sample_id")
+    s0 = c3_te.sample_ids[0]
+    row0 = c3_te.expression_tpm.filter(pl.col("sample_id") == s0)
+    c3_single = slice_cohort_to_samples(c3_te, [s0])
+
+    art = example_clf.fit((c1, c2)).unwrap()
+    assert isinstance(art.model_state, FittedExamplePyTorchModel)
+    for tensor_param in art.model_state.state_dict_cpu.values():
+        assert tensor_param.device.type == "cpu"
+        assert not tensor_param.requires_grad
+
+    # 2. Test-label blindness & 3. Single-patient vs. batch equivalence
+    c3_flipped = MultiOmicCohort(
+        cohort_id=c3_te.cohort_id,
+        cancer_type=c3_te.cancer_type,
+        sample_ids=c3_te.sample_ids,
+        expression_tpm=c3_te.expression_tpm,
+        clinical_annotations=c3_te.clinical_annotations.with_columns(
+            (1.0 - pl.col("response_binary")).alias("response_binary")
+        ),
+        tmb_scores=c3_te.tmb_scores,
+        driver_mutations=c3_te.driver_mutations,
+        cna_scores=c3_te.cna_scores,
+    )
+    batch_df = example_clf.predict(c3_te, art).unwrap().predictions
+    flipped_df = example_clf.predict(c3_flipped, art).unwrap().predictions
+    p0_batch = batch_df.filter(pl.col("sample_id") == s0)
+    p0_single = example_clf.predict(c3_single, art).unwrap().predictions
+
+    for col in ("raw_score", "score", "probability", "binary_call"):
+        assert np.allclose(batch_df[col].to_numpy(), flipped_df[col].to_numpy(), atol=1e-12)
+        assert np.allclose(p0_batch[col].to_numpy(), p0_single[col].to_numpy(), atol=1e-11)
+
+    # 4. Hypothesis adversarial peer-perturbation invariance
+    @settings(max_examples=12, deadline=None)
+    @given(peer_scale=st.floats(min_value=0.05, max_value=250.0, allow_nan=False, allow_infinity=False))
+    def _check_example_peer_invariance(peer_scale: float) -> None:
+        peers = c3_te.expression_tpm.filter(pl.col("sample_id") != s0).with_columns([
+            (pl.col(g) * peer_scale + 5.0).alias(g) for g in all_genes
+        ])
+        c3_perturbed = MultiOmicCohort(
+            cohort_id=c3_te.cohort_id,
+            cancer_type=c3_te.cancer_type,
+            sample_ids=c3_te.sample_ids,
+            expression_tpm=pl.concat([row0, peers], how="vertical"),
+            clinical_annotations=c3_te.clinical_annotations,
+            tmb_scores=c3_te.tmb_scores,
+            driver_mutations=Nothing,
+            cna_scores=Nothing,
+        )
+        p0_pert = example_clf.predict(c3_perturbed, art).unwrap().predictions.filter(pl.col("sample_id") == s0)
+        for col in ("raw_score", "score", "probability", "binary_call"):
+            assert np.allclose(p0_batch[col].to_numpy(), p0_pert[col].to_numpy(), atol=1e-11)
+
+    _check_example_peer_invariance()
+
 
 
