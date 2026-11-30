@@ -89,7 +89,7 @@ class RunBenchmarkCliConfig(BaseModel):
     min_class_samples: int = 3
     enable_combined_pools: bool = True
     common_sample_intersection: bool = False
-    include_survival_dca: bool = True
+    include_survival_dca: bool = False
     include_perturbations: bool = False
     perturbation_bootstrap: int = 200
 
@@ -680,9 +680,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--include-survival-dca",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Evaluate out-of-sample OS/PFS survival (C-index, Cox HR) and DCA net benefit (default: True).",
+        action="store_true",
+        default=False,
+        help="Also evaluate out-of-sample OS/PFS survival (C-index, Cox HR) and DCA net benefit.",
     )
     parser.add_argument(
         "--include-perturbations",
