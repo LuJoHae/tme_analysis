@@ -94,7 +94,7 @@ class RunBenchmarkCliConfig(BaseModel):
     cohort_ids: tuple[str, ...] = DEFAULT_IATLAS_COHORTS
     test_cohort_ids: tuple[str, ...] = ()
     selected_strata: Maybe[tuple[str, ...]] = Nothing
-    stage3c_dir: Maybe[Path] = Nothing
+    meta42_deconv_dir: Maybe[Path] = Nothing
     output_dir: Path = Path("output/classifier_benchmark")
     n_bootstrap: int = 1000
     cv_folds: int = 5
@@ -108,8 +108,8 @@ class RunBenchmarkCliConfig(BaseModel):
     perturbation_bootstrap: int = 200
 
 
-def resolve_stage3c_dir(explicit: Maybe[Path], repo_root: Path) -> Result[Path, str]:
-    """Locate Stage 3b/3c single-cell Meta42 reference resources if available."""
+def resolve_meta42_deconv_dir(explicit: Maybe[Path], repo_root: Path) -> Result[Path, str]:
+    """Locate Consensus-Meta42 single-cell deconvolution reference resources if available."""
     env_data = os.environ.get("TME_DATA_DIR", "").strip()
     candidates: list[Path] = []
     match explicit:
@@ -131,16 +131,16 @@ def resolve_stage3c_dir(explicit: Maybe[Path], repo_root: Path) -> Result[Path, 
         frac_3c = cand / "fractions" / "raw_instaprism_Consensus-Meta42_on_PanCancer-Combined.parquet"
         if phi_3b.exists() or frac_3c.exists():
             return Success(cand)
-    return Failure("Stage 3b/3c Consensus-Meta42 deconvolution resources were not found on disk.")
+    return Failure("Consensus-Meta42 deconvolution resources were not found on disk.")
 
 
 def load_optional_deconv_resources(
-    explicit_stage3c: Maybe[Path],
+    explicit_meta42_deconv: Maybe[Path],
     repo_root: Path,
 ) -> Maybe[DeconvClassifierResources]:
     """Load DeconvClassifierResources as `Some(...)` when present on disk, or `Nothing` otherwise."""
     return (
-        resolve_stage3c_dir(explicit_stage3c, repo_root)
+        resolve_meta42_deconv_dir(explicit_meta42_deconv, repo_root)
         .bind(load_consensus_meta42_resources)
         .map(lambda res: Some(res))
         .value_or(Nothing)
@@ -203,7 +203,7 @@ def resolve_cli_classifiers(
         or any(name in deconv_ids for name in config.target_classifiers)
     )
     deconv_maybe: Maybe[DeconvClassifierResources] = (
-        load_optional_deconv_resources(config.stage3c_dir, repo_root)
+        load_optional_deconv_resources(config.meta42_deconv_dir, repo_root)
         if needs_deconv_attempt
         else Nothing
     )
@@ -634,10 +634,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Optional comma-separated clinical strata (e.g. 'Pre_Standard,Pre_Extreme'; empty = all valid strata).",
     )
     parser.add_argument(
-        "--stage3c-dir",
+        "--meta42-deconv-dir",
         type=Path,
         default=None,
-        help="Optional Stage 3c directory path for Deconvolution_Inference_Our resources.",
+        help="Optional Consensus-Meta42 deconvolution directory path for Deconvolution_Inference_Our resources.",
     )
     parser.add_argument(
         "-o",
@@ -753,10 +753,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint returning POSIX exit status."""
     args = build_arg_parser().parse_args(argv)
     repo_root = find_repo_root()
-    stage3c_maybe: Maybe[Path] = Some(args.stage3c_dir) if args.stage3c_dir is not None else Nothing
+    meta42_deconv_maybe: Maybe[Path] = (
+        Some(args.meta42_deconv_dir) if args.meta42_deconv_dir is not None else Nothing
+    )
 
     if args.list_classifiers:
-        deconv_opt = load_optional_deconv_resources(stage3c_maybe, repo_root)
+        deconv_opt = load_optional_deconv_resources(meta42_deconv_maybe, repo_root)
         catalog_df = build_catalog_dataframe(deconv_opt)
         print("=== Registered tme_response Benchmark Classifiers ===", flush=True)
         with pl.Config(tbl_rows=140, tbl_cols=10, tbl_width_chars=150):
@@ -778,7 +780,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         cohort_ids=tuple(c.strip() for c in str(args.cohorts).split(",") if c.strip()),
         test_cohort_ids=tuple(c.strip() for c in str(args.test_cohorts).split(",") if c.strip()),
         selected_strata=selected_strata,
-        stage3c_dir=stage3c_maybe,
+        meta42_deconv_dir=meta42_deconv_maybe,
         output_dir=out_dir,
         n_bootstrap=int(args.n_bootstrap),
         cv_folds=int(args.cv_folds),
