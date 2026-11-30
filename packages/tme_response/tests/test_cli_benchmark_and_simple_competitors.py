@@ -334,6 +334,7 @@ def test_single_classifier_cli_and_all_eight_metrics_plotting(tmp_path: Path) ->
         n_bootstrap=40,
         cv_folds=3,
         cv_repeats=2,
+        include_survival_dca=True,
     )
     exec_res = execute_benchmark_cli(run_cfg, cohorts, single_clf)
     assert isinstance(exec_res, Success)
@@ -388,6 +389,8 @@ def test_one_vs_simple_competitors_and_holdout_cli(tmp_path: Path) -> None:
     )
     exec_res = execute_benchmark_cli(run_cfg, cohorts, vs_clfs)
     assert isinstance(exec_res, Success)
+    assert not (bench_dir / "survival_benchmark_metrics.parquet").exists()
+    assert not (bench_dir / "dca_benchmark_metrics.parquet").exists()
 
     loco_df = pl.read_parquet(bench_dir / "benchmark_metrics.parquet")
     assert set(loco_df["predictor_name"].unique().to_list()) == {
