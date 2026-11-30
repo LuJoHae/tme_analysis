@@ -2,13 +2,8 @@
 
 Unlike `random_gene_ml.py` (which shares a generic dispatcher across 5 ML families), this file
 implements a single standalone PyTorch classifier from top to bottom with numbered
-`[INTEGRATION STEP 1..6]` comments explaining every `tme_response` contract requirement.
-
-Follow Steps 7..10 in:
-  - Step 7: `packages/tme_response/src/tme_response/classifiers/registry.py`
-  - Step 8: `packages/tme_response/src/tme_response/visualization/display_labels.py`
-  - Step 9: `packages/tme_response/src/tme_response/classifiers/__init__.py` & `tme_response/__init__.py`
-  - Step 10: `packages/tme_response/tests/test_cli_benchmark_and_simple_competitors.py`
+`[INTEGRATION STEP 1..10]` comments explaining both the classifier implementation (Steps 1..6)
+and every external `tme_response` wiring touchpoint (Steps 7..10 at the bottom of this file).
 """
 
 from __future__ import annotations
@@ -368,3 +363,77 @@ def make_example_pytorch_classifier() -> ClassifierSpec[FittedExamplePyTorchMode
         predict_fn=_predict_example_classifier,
         model_type=FittedExamplePyTorchModel,
     )
+
+
+# ======================================================================================
+# EXTERNAL WIRING CHECKLIST (STEPS 7..10 OUTSIDE THIS FILE)
+# ======================================================================================
+#
+# [INTEGRATION STEP 7 — Catalog Registration]
+# File: `packages/tme_response/src/tme_response/classifiers/registry.py`
+#
+#   Import your builder and add it to `ordered_candidates` inside
+#   `build_full_classifier_catalog()`:
+#
+#       from .example_classifier import make_example_pytorch_classifier
+#       ...
+#       ordered_candidates: tuple[BiomarkerClassifier, ...] = (
+#           *build_comparator_classifiers(),
+#           *build_random_gene_ml_classifiers(),
+#           make_example_pytorch_classifier(),
+#           ...
+#       )
+#
+#   Why here? `build_full_classifier_catalog()` powers `run_classifier_benchmark.py
+#   --list-classifiers` and `resolve_classifier_selection(target_names=...)` (used by
+#   `--classifier Example_PyTorch_Classifier` and `--vs-simple`), while leaving the
+#   locked manuscript reproducibility presets (`all_32`, `all_47`) completely unchanged.
+#
+# --------------------------------------------------------------------------------------
+# [INTEGRATION STEP 8 — Publication Display Label]
+# File: `packages/tme_response/src/tme_response/visualization/display_labels.py`
+#
+#   Add an entry to `PREDICTOR_DISPLAY_MAP` with ZERO underscores (`_`):
+#
+#       PREDICTOR_DISPLAY_MAP: Final[Mapping[str, str]] = {
+#           ...
+#           "Example_PyTorch_Classifier": "Example PyTorch Net (8 Immune Genes)",
+#       }
+#
+#   Why? All leaderboards and Altair `.svg` figures map internal IDs through
+#   `get_predictor_display_label()`, and unit tests enforce `"_" not in label` across
+#   every classifier in `build_full_classifier_catalog()`.
+#
+# --------------------------------------------------------------------------------------
+# [INTEGRATION STEP 9 — Public Package Re-Exports]
+# Files:
+#   - `packages/tme_response/src/tme_response/classifiers/__init__.py`
+#   - `packages/tme_response/src/tme_response/__init__.py`
+#
+#   Re-export `EXAMPLE_PYTORCH_GENES`, `EXAMPLE_PYTORCH_PREDICTOR_ID`,
+#   `FittedExamplePyTorchModel`, and `make_example_pytorch_classifier` in `__all__` so
+#   downstream notebooks, scripts, and tests can import them from `tme_response`.
+#
+# --------------------------------------------------------------------------------------
+# [INTEGRATION STEP 10 — Zero-Leakage Contract Tests & CLI Benchmarking]
+# File: `packages/tme_response/tests/test_cli_benchmark_and_simple_competitors.py`
+#
+#   Verify four mandatory invariants before running benchmarks (see
+#   `test_example_pytorch_classifier_integration_contract`):
+#     1. Catalog & display-label resolution (`resolve_classifier_selection` + no `_`).
+#     2. Strict test-label blindness (flipping `test_cohort` `response_binary` changes
+#        nothing in `raw_score`, `score`, `probability`, or `binary_call`).
+#     3. Single-patient vs. batch equivalence (predicting on 1 patient == predicting
+#        inside a multi-patient cohort within `atol=1e-11`).
+#     4. Hypothesis peer-perturbation invariance (scaling/shifting peer patients in
+#        `test_cohort` leaves target patient `s0`'s predictions unchanged).
+#
+#   Once verified, benchmark and plot via the standalone CLI scripts (zero edits to
+#   `scripts/benchmark_classifiers/` are required):
+#
+#       uv run python scripts/benchmark_classifiers/run_classifier_benchmark.py \
+#         --classifier Example_PyTorch_Classifier --vs-simple --strata Pre_Standard
+#
+#       uv run python scripts/benchmark_classifiers/plot_classifier_benchmark.py \
+#         -i output/classifier_benchmark -o output/classifier_benchmark/figures
+# ======================================================================================

@@ -140,11 +140,6 @@ def build_full_classifier_catalog(
     ordered_candidates: tuple[BiomarkerClassifier, ...] = (
         *build_comparator_classifiers(),
         *build_random_gene_ml_classifiers(),
-        # [INTEGRATION STEP 7 — Catalog Registration (see classifiers/example_classifier.py)]:
-        # Registering a new `ClassifierSpec` inside `build_full_classifier_catalog()` makes it
-        # discoverable by `run_classifier_benchmark.py --list-classifiers` and selectable via
-        # `--classifier Example_PyTorch_Classifier` (with optional `--vs-simple`), while leaving
-        # locked manuscript presets (`all_32`, `all_47`) completely unchanged.
         make_example_pytorch_classifier(),
         *build_all_l2_panel_classifiers(),
         *build_elasticnet_panel_classifiers(deconv_resources),
