@@ -14,6 +14,15 @@ from .deconvolution import (
     make_consensus_meta42_classifier,
     make_consensus_meta42_hybrid_classifier,
 )
+# [INTEGRATION STEP 9 — Public Package Re-Exports (see classifiers/example_classifier.py)]:
+# Re-export the predictor ID, gene tuple, frozen model type, and constructor here (and in
+# `tme_response/__init__.py`) so notebooks, scripts, and tests can import them from `tme_response`.
+from .example_classifier import (
+    EXAMPLE_PYTORCH_GENES,
+    EXAMPLE_PYTORCH_PREDICTOR_ID,
+    FittedExamplePyTorchModel,
+    make_example_pytorch_classifier,
+)
 from .protocol import (
     BiomarkerClassifier,
     CalibrationParams,
@@ -110,10 +119,13 @@ __all__ = [
     "DeconvClassifierResources",
     "ELASTICNET_DECONV_ID",
     "ELASTICNET_GRID",
+    "EXAMPLE_PYTORCH_GENES",
+    "EXAMPLE_PYTORCH_PREDICTOR_ID",
     "FittedClassifierArtifact",
     "FittedDeconvMeta42Model",
     "FittedDeconvPlatformStats",
     "FittedElasticNetPanelModel",
+    "FittedExamplePyTorchModel",
     "FittedPublishedModel",
     "FittedPyTorchState",
     "FittedRandomForestPanelModel",
@@ -163,6 +175,7 @@ __all__ = [
     "make_consensus_meta42_hybrid_classifier",
     "make_elasticnet_biomarker_panel_classifier",
     "make_elasticnet_meta42_classifier",
+    "make_example_pytorch_classifier",
     "make_l2_biomarker_panel_classifier",
     "make_logreg_gene_classifier",
     "make_mlp_gene_classifier",

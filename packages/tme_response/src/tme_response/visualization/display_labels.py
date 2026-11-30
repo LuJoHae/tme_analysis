@@ -68,6 +68,11 @@ PREDICTOR_DISPLAY_MAP: Final[Mapping[str, str]] = {
     "RandomGenes_XGBoost": "Random 15 Genes (XGBoost)",
     "RandomGenes_MLP": "Random 15 Genes (MLP)",
     "RandomGenes_PyTorch": "Random 15 Genes (PyTorch Net)",
+    # [INTEGRATION STEP 8 — Publication Display Label (see classifiers/example_classifier.py)]:
+    # Every registered `predictor_name` must map to a human-readable publication label containing
+    # ZERO underscores ('_'). Leaderboards and Altair SVG figures render this label, and unit
+    # tests assert `"_" not in get_predictor_display_label(clf.predictor_name)` across the catalog.
+    "Example_PyTorch_Classifier": "Example PyTorch Net (8 Immune Genes)",
 }
 
 PREDICTOR_CATEGORY_MAP: Final[Mapping[str, str]] = {
