@@ -1,14 +1,15 @@
-"""Fixed random-gene machine-learning classifiers (`LogReg`, `SVM`, `XGBoost`, `MLP`).
+"""Fixed random-gene machine-learning classifiers (`LogReg`, `SVM`, `XGBoost`, `MLP`, `PyTorch`).
 
-Provides strict zero-leakage out-of-sample `ClassifierSpec` constructors for four distinct ML model
+Provides strict zero-leakage out-of-sample `ClassifierSpec` constructors for five distinct ML model
 families—L2 Logistic Regression, Radial-Basis-Function SVM, Gradient-Boosted Decision Trees (XGBoost),
-and Multi-Layer Perceptron (MLP)—evaluated both as reusable gene-panel builders and on four disjoint,
-fixed hardcoded 15-gene background sets sampled deterministically across the 9 iAtlas cohorts.
+scikit-learn Multi-Layer Perceptron (MLP), and a PyTorch LayerNorm-GELU neural network—evaluated both
+as reusable gene-panel builders and on five disjoint, fixed hardcoded 15-gene background sets sampled
+deterministically across the 9 iAtlas cohorts.
 """
 
 from __future__ import annotations
 
-from typing import Final, Literal, Sequence, assert_never
+from typing import Final, Literal, Mapping, Sequence, assert_never
 import warnings
 import numpy as np
 import numpy.typing as npt
@@ -21,6 +22,8 @@ from sklearn.metrics import roc_auc_score  # type: ignore[import-untyped]
 from sklearn.model_selection import GroupKFold, StratifiedKFold  # type: ignore[import-untyped]
 from sklearn.neural_network import MLPClassifier  # type: ignore[import-untyped]
 from sklearn.svm import SVC  # type: ignore[import-untyped]
+import torch
+from torch import nn
 from xgboost import XGBClassifier
 
 from ..schemas import MultiOmicCohort, PredictionResult
@@ -34,7 +37,7 @@ from .protocol import (
     fit_calibration_head,
 )
 
-RandomMLKind = Literal["logreg", "svm", "xgboost", "mlp"]
+RandomMLKind = Literal["logreg", "svm", "xgboost", "mlp", "pytorch"]
 
 RANDOM_GENES_LOGREG: Final[tuple[str, ...]] = (
     "CDKN2D",
@@ -108,10 +111,29 @@ RANDOM_GENES_MLP: Final[tuple[str, ...]] = (
     "VILL",
 )
 
+RANDOM_GENES_PYTORCH: Final[tuple[str, ...]] = (
+    "ADCYAP1R1",
+    "BACE2",
+    "DCC",
+    "DNAH5",
+    "FTO",
+    "GALNT17",
+    "KHK",
+    "MTMR14",
+    "RAB1B",
+    "RMDN3",
+    "SERTAD3",
+    "SMC1B",
+    "STAG3L5P",
+    "TIGD4",
+    "ZSWIM3",
+)
+
 RANDOM_LOGREG_PREDICTOR_ID: Final[str] = "RandomGenes_LogReg"
 RANDOM_SVM_PREDICTOR_ID: Final[str] = "RandomGenes_SVM"
 RANDOM_XGBOOST_PREDICTOR_ID: Final[str] = "RandomGenes_XGBoost"
 RANDOM_MLP_PREDICTOR_ID: Final[str] = "RandomGenes_MLP"
+RANDOM_PYTORCH_PREDICTOR_ID: Final[str] = "RandomGenes_PyTorch"
 
 _LOGREG_C_GRID: Final[tuple[float, ...]] = (0.01, 0.1, 1.0)
 _SVM_C_GRID: Final[tuple[float, ...]] = (0.25, 1.0, 4.0)
@@ -121,6 +143,21 @@ _MLP_GRID: Final[tuple[tuple[tuple[int, ...], float], ...]] = (
     ((16,), 0.1),
     ((16, 8), 1.0),
 )
+_PYTORCH_GRID: Final[tuple[tuple[tuple[int, ...], float], ...]] = (
+    ((16,), 0.05),
+    ((16,), 0.01),
+    ((16, 8), 0.05),
+)
+
+
+class FittedPyTorchState(BaseModel):
+    """Immutable detached CPU state_dict and layer dimensions for a fitted PyTorch network."""
+
+    model_config = ConfigDict(frozen=True, arbitrary_types_allowed=True)
+
+    in_features: int
+    hidden_dims: tuple[int, ...]
+    state_dict_cpu: Mapping[str, torch.Tensor]
 
 
 class FittedRandomGeneMLModel(BaseModel):
@@ -241,8 +278,65 @@ def _candidate_specs_for_kind(learner_kind: RandomMLKind) -> tuple[str, ...]:
             return tuple(f"max_depth={md},reg_lambda={rl}" for md, rl in _XGB_GRID)
         case "mlp":
             return tuple(f"hidden={hid},alpha={alpha}" for hid, alpha in _MLP_GRID)
+        case "pytorch":
+            return tuple(f"hidden={hid},weight_decay={wd}" for hid, wd in _PYTORCH_GRID)
         case _ as unreachable:
             assert_never(unreachable)
+
+
+def _build_pytorch_sequential(
+    in_features: int,
+    hidden_dims: tuple[int, ...],
+    dropout: float,
+) -> nn.Sequential:
+    """Construct a sample-wise LayerNorm + GELU PyTorch network in float64 without OOP subclassing."""
+    layers: list[nn.Module] = []
+    prev_dim = in_features
+    for h_dim in hidden_dims:
+        layers.extend((
+            nn.Linear(prev_dim, h_dim, dtype=torch.float64),
+            nn.LayerNorm(h_dim, dtype=torch.float64),
+            nn.GELU(),
+            nn.Dropout(p=dropout),
+        ))
+        prev_dim = h_dim
+    layers.append(nn.Linear(prev_dim, 1, dtype=torch.float64))
+    return nn.Sequential(*layers)
+
+
+def _fit_pytorch_state(
+    z_train: npt.NDArray[np.float64],
+    y_train: npt.NDArray[np.int32],
+    hidden_dims: tuple[int, ...],
+    weight_decay: float,
+    pos_weight: float,
+) -> FittedPyTorchState:
+    """Fit a deterministic float64 CPU PyTorch network and return an immutable detached state."""
+    in_dim = int(z_train.shape[1])
+    with torch.random.fork_rng(devices=()):
+        torch.manual_seed(42)
+        net = _build_pytorch_sequential(in_dim, hidden_dims, dropout=0.2)
+        net.train()
+        x_t = torch.as_tensor(z_train, dtype=torch.float64)
+        y_t = torch.as_tensor(y_train.reshape(-1, 1), dtype=torch.float64)
+        loss_fn = nn.BCEWithLogitsLoss(
+            pos_weight=torch.tensor([pos_weight], dtype=torch.float64)
+        )
+        optimizer = torch.optim.AdamW(net.parameters(), lr=0.01, weight_decay=weight_decay)
+        for _ in range(120):
+            optimizer.zero_grad()
+            loss = loss_fn(net(x_t), y_t)
+            loss.backward()
+            optimizer.step()
+
+    frozen_sd: dict[str, torch.Tensor] = {
+        k: v.detach().cpu().clone() for k, v in net.state_dict().items()
+    }
+    return FittedPyTorchState(
+        in_features=in_dim,
+        hidden_dims=hidden_dims,
+        state_dict_cpu=frozen_sd,
+    )
 
 
 def _fit_single_estimator(
@@ -308,6 +402,15 @@ def _fit_single_estimator(
                 )
                 clf_mlp.fit(z_train, y_train)
                 return clf_mlp
+            case "pytorch":
+                pt_hidden, pt_wd = _PYTORCH_GRID[candidate_idx]
+                return _fit_pytorch_state(
+                    z_train=z_train,
+                    y_train=y_train,
+                    hidden_dims=pt_hidden,
+                    weight_decay=pt_wd,
+                    pos_weight=pos_weight,
+                )
             case _ as unreachable:
                 assert_never(unreachable)
 
@@ -340,6 +443,19 @@ def _predict_raw_margins(
             probs = np.clip(np.asarray(estimator.predict_proba(z_eval)[:, 1], dtype=np.float64), 1e-6, 1.0 - 1e-6)
             logits = np.log(probs / (1.0 - probs))
             return Success(np.asarray(logits, dtype=np.float64).reshape(-1))
+        case "pytorch":
+            if not isinstance(estimator, FittedPyTorchState):
+                return Failure("Expected FittedPyTorchState estimator.")
+            net_eval = _build_pytorch_sequential(
+                in_features=estimator.in_features,
+                hidden_dims=estimator.hidden_dims,
+                dropout=0.0,
+            )
+            net_eval.load_state_dict(dict(estimator.state_dict_cpu))
+            net_eval.eval()
+            with torch.no_grad():
+                logits_pt = net_eval(torch.as_tensor(z_eval, dtype=torch.float64)).reshape(-1).numpy()
+            return Success(np.asarray(logits_pt, dtype=np.float64))
         case _ as unreachable:
             assert_never(unreachable)
 
@@ -491,11 +607,20 @@ def make_mlp_gene_classifier(
     return _make_ml_gene_classifier(predictor_name, genes, "mlp")
 
 
+def make_pytorch_gene_classifier(
+    predictor_name: str = RANDOM_PYTORCH_PREDICTOR_ID,
+    genes: Sequence[str] = RANDOM_GENES_PYTORCH,
+) -> ClassifierSpec[FittedRandomGeneMLModel]:
+    """Construct a zero-leakage PyTorch LayerNorm-GELU neural network classifier over `genes`."""
+    return _make_ml_gene_classifier(predictor_name, genes, "pytorch")
+
+
 def build_random_gene_ml_classifiers() -> tuple[BiomarkerClassifier, ...]:
-    """Construct the 4 fixed hardcoded random-gene ML classifiers (LogReg, SVM, XGBoost, MLP)."""
+    """Construct the 5 fixed hardcoded random-gene ML classifiers (LogReg, SVM, XGBoost, MLP, PyTorch)."""
     return (
         make_logreg_gene_classifier(),
         make_svm_gene_classifier(),
         make_xgboost_gene_classifier(),
         make_mlp_gene_classifier(),
+        make_pytorch_gene_classifier(),
     )

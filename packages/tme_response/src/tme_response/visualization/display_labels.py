@@ -67,6 +67,7 @@ PREDICTOR_DISPLAY_MAP: Final[Mapping[str, str]] = {
     "RandomGenes_SVM": "Random 15 Genes (RBF SVM)",
     "RandomGenes_XGBoost": "Random 15 Genes (XGBoost)",
     "RandomGenes_MLP": "Random 15 Genes (MLP)",
+    "RandomGenes_PyTorch": "Random 15 Genes (PyTorch Net)",
 }
 
 PREDICTOR_CATEGORY_MAP: Final[Mapping[str, str]] = {
