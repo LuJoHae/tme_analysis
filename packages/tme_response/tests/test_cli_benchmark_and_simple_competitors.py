@@ -33,12 +33,15 @@ from tme_response import (
     BiomarkerClassifier,
     ClassifierPreset,
     DeconvClassifierResources,
+    FittedClassifierArtifact,
     FittedElasticNetPanelModel,
     FittedRandomForestPanelModel,
+    FittedRandomGeneMLModel,
     MultiOmicCohort,
     SingleCellReferenceMatrix,
     build_comparator_classifiers,
     build_full_classifier_catalog,
+    build_random_gene_ml_classifiers,
     build_simple_competitor_classifiers,
     build_supervised_panel_classifiers,
     collect_required_genes,
@@ -62,7 +65,12 @@ def _make_synthetic_cohorts() -> tuple[MultiOmicCohort, MultiOmicCohort, MultiOm
         include_weighted_variants=True,
         include_simple_competitors=True,
     ).unwrap()
-    genes = tuple(sorted(collect_required_genes(clfs) | {"GZMA", "PRF1", "CXCL9", "CD8A", "CD274", "PDCD1", "B2M"}))
+    genes = tuple(
+        sorted(
+            collect_required_genes((*clfs, *build_random_gene_ml_classifiers()))
+            | {"GZMA", "PRF1", "CXCL9", "CD8A", "CD274", "PDCD1", "B2M"}
+        )
+    )
     cohorts: list[MultiOmicCohort] = []
 
     for idx, (cid, cancer) in enumerate((
@@ -119,6 +127,7 @@ def _make_synthetic_cohorts() -> tuple[MultiOmicCohort, MultiOmicCohort, MultiOm
 
 _ALL_NON_DECONV_CLFS: tuple[BiomarkerClassifier, ...] = (
     *build_comparator_classifiers(),
+    *build_random_gene_ml_classifiers(),
     *build_supervised_panel_classifiers(),
 )
 ALL_NON_DECONV_NAMES: tuple[str, ...] = tuple(c.predictor_name for c in _ALL_NON_DECONV_CLFS)
@@ -216,7 +225,7 @@ def test_unknown_classifier_and_missing_deconv_fail_cleanly() -> None:
     assert isinstance(preset_missing, Failure)
 
     cat_df = build_catalog_dataframe(Nothing)
-    assert cat_df.height == 112  # 31 comparators + 27 L2 + 27 ElasticNet + 27 RF
+    assert cat_df.height == 116  # 31 comparators + 4 random-gene ML + 27 L2 + 27 ElasticNet + 27 RF
     assert int(cat_df["in_simple_competitors"].sum()) == len(DEFAULT_SIMPLE_COMPETITORS)
     assert "weight_learner" not in cat_df.columns
     assert cat_df.columns == [
@@ -507,4 +516,85 @@ def test_preset_single_source_of_truth_and_explicit_missing_deconv_failure(tmp_p
     explicit_res = resolve_cli_classifiers(explicit_clf_cfg, tmp_path)
     assert isinstance(explicit_res, Success)
     assert [c.predictor_name for c in explicit_res.unwrap()] == ["Gene_CXCL9"]
+
+
+def test_random_gene_ml_classifiers_zero_peer_and_label_leakage() -> None:
+    """Verify RandomGenes LogReg, SVM, XGBoost, and MLP presets, disjoint 15-gene sets, and zero leakage."""
+    rg_only = resolve_classifier_selection(preset="random_gene_ml").unwrap()
+    assert [c.predictor_name for c in rg_only] == [
+        "RandomGenes_LogReg",
+        "RandomGenes_SVM",
+        "RandomGenes_XGBoost",
+        "RandomGenes_MLP",
+    ]
+    for clf in rg_only:
+        assert len(clf.required_genes) == 15
+    assert len(collect_required_genes(rg_only)) == 60
+
+    rg_vs_simple = resolve_classifier_selection(
+        preset="random_gene_ml",
+        include_simple_competitors=True,
+    ).unwrap()
+    assert len(rg_vs_simple) == 4 + len(DEFAULT_SIMPLE_COMPETITORS)
+
+    c1, c2, c3_te = _make_synthetic_cohorts()
+    all_genes = tuple(c for c in c1.expression_tpm.columns if c != "sample_id")
+    s0 = c3_te.sample_ids[0]
+    row0 = c3_te.expression_tpm.filter(pl.col("sample_id") == s0)
+    c3_single = slice_cohort_to_samples(c3_te, [s0])
+    c3_flipped_labels = MultiOmicCohort(
+        cohort_id=c3_te.cohort_id,
+        cancer_type=c3_te.cancer_type,
+        sample_ids=c3_te.sample_ids,
+        expression_tpm=c3_te.expression_tpm,
+        clinical_annotations=c3_te.clinical_annotations.with_columns(
+            (1.0 - pl.col("response_binary")).alias("response_binary")
+        ),
+        tmb_scores=c3_te.tmb_scores,
+        driver_mutations=c3_te.driver_mutations,
+        cna_scores=c3_te.cna_scores,
+    )
+
+    fitted_rg: list[tuple[BiomarkerClassifier, FittedClassifierArtifact, pl.DataFrame]] = []
+    for clf in rg_only:
+        art = clf.fit((c1, c2)).unwrap()
+        assert isinstance(art.model_state, FittedRandomGeneMLModel)
+        full_pred = clf.predict(c3_te, art).unwrap().predictions
+        flipped_pred = clf.predict(c3_flipped_labels, art).unwrap().predictions
+        p_batch = full_pred.filter(pl.col("sample_id") == s0)
+        p_single = clf.predict(c3_single, art).unwrap().predictions
+        for col in ("raw_score", "score", "probability", "binary_call"):
+            assert np.allclose(full_pred[col].to_numpy(), flipped_pred[col].to_numpy(), atol=1e-12)
+            assert np.allclose(p_batch[col].to_numpy(), p_single[col].to_numpy(), atol=1e-11), (
+                f"Batch vs single mismatch in {clf.predictor_name} ({col})"
+            )
+        fitted_rg.append((clf, art, p_batch))
+
+    @settings(max_examples=12, deadline=None)
+    @given(peer_scale=st.floats(min_value=0.05, max_value=250.0, allow_nan=False, allow_infinity=False))
+    def _check_peer_invariance(peer_scale: float) -> None:
+        peers = c3_te.expression_tpm.filter(pl.col("sample_id") != s0).with_columns([
+            (pl.col(g) * peer_scale + 7.5).alias(g) for g in all_genes
+        ])
+        c3_perturbed = MultiOmicCohort(
+            cohort_id=c3_te.cohort_id,
+            cancer_type=c3_te.cancer_type,
+            sample_ids=c3_te.sample_ids,
+            expression_tpm=pl.concat([row0, peers], how="vertical"),
+            clinical_annotations=c3_te.clinical_annotations,
+            tmb_scores=c3_te.tmb_scores,
+            driver_mutations=c3_te.tmb_scores.map(lambda _: c3_te.driver_mutations.unwrap()) if c3_te.driver_mutations != Nothing else Nothing,
+            cna_scores=Nothing,
+        )
+        for clf_item, art_obj, p0_ref in fitted_rg:
+            p_pert = (
+                clf_item.predict(c3_perturbed, art_obj)
+                .unwrap()
+                .predictions.filter(pl.col("sample_id") == s0)
+            )
+            for col in ("raw_score", "score", "probability", "binary_call"):
+                assert np.allclose(p0_ref[col].to_numpy(), p_pert[col].to_numpy(), atol=1e-11)
+
+    _check_peer_invariance()
+
 
