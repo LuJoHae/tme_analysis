@@ -15,6 +15,7 @@ from .deconvolution import (
 )
 from .protocol import BiomarkerClassifier
 from .published import build_comparator_classifiers
+from .random_gene_ml import build_random_gene_ml_classifiers
 from .supervised_panels import build_supervised_panel_classifiers
 from .weighted_biomarkers import (
     ELASTICNET_DECONV_ID,
@@ -29,6 +30,7 @@ from .weighted_biomarkers import (
 ClassifierPreset = Literal[
     "simple_competitors",
     "simple_with_weighted",
+    "random_gene_ml",
     "comparators",
     "supervised_panels",
     "comparators_and_supervised",
@@ -136,6 +138,7 @@ def build_full_classifier_catalog(
     ).value_or(())
     ordered_candidates: tuple[BiomarkerClassifier, ...] = (
         *build_comparator_classifiers(),
+        *build_random_gene_ml_classifiers(),
         *build_all_l2_panel_classifiers(),
         *build_elasticnet_panel_classifiers(deconv_resources),
         *build_rf_panel_classifiers(deconv_resources),
@@ -191,6 +194,9 @@ def resolve_classifier_selection(
                 *build_simple_competitor_classifiers(),
                 *build_simple_weighted_panel_classifiers(),
             )
+        case "random_gene_ml":
+            rg_base = build_random_gene_ml_classifiers()
+            base = (*rg_base, *build_simple_competitor_classifiers()) if include_simple_competitors else rg_base
         case "comparators":
             base = build_comparator_classifiers()
         case "supervised_panels":

@@ -63,6 +63,10 @@ PREDICTOR_DISPLAY_MAP: Final[Mapping[str, str]] = {
     "Supervised_MCP_CD8": "Supervised CD8 T cells (L2 Panel)",
     "Supervised_MCP_Lineages": "Supervised MCP Lineages (L2 Panel)",
     "Supervised_Ayers_GEP_TMB": "Supervised GEP + TMB (L2 Panel)",
+    "RandomGenes_LogReg": "Random 15 Genes (Logistic Regression)",
+    "RandomGenes_SVM": "Random 15 Genes (RBF SVM)",
+    "RandomGenes_XGBoost": "Random 15 Genes (XGBoost)",
+    "RandomGenes_MLP": "Random 15 Genes (MLP)",
 }
 
 PREDICTOR_CATEGORY_MAP: Final[Mapping[str, str]] = {
