@@ -15,10 +15,10 @@ import argparse
 import os
 import sys
 from pathlib import Path
-from typing import Final, Literal, Mapping, Sequence, assert_never
+from typing import Final, Literal, Mapping, Sequence
 
 import polars as pl
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 from returns.maybe import Maybe, Nothing, Some
 from returns.result import Failure, Result, Success
 
@@ -33,13 +33,14 @@ for _extra_path in (
 
 from tme_datasets.paths import find_repo_root
 from tme_response import (
+    CLASSIFIER_PRESETS,
     DECONV_HYBRID_PREDICTOR_ID,
     DECONV_PREDICTOR_ID,
+    DECONV_PREDICTOR_NAMES,
+    DECONV_PRESETS,
     DEFAULT_IATLAS_COHORTS,
     DEFAULT_IATLAS_COMBINED_POOLS,
     DEFAULT_SIMPLE_COMPETITORS,
-    ELASTICNET_DECONV_ID,
-    RF_DECONV_ID,
     BenchmarkConfig,
     BenchmarkSuiteOutput,
     BiomarkerClassifier,
@@ -52,6 +53,7 @@ from tme_response import (
     collect_required_genes,
     compute_perturbation_resilience,
     evaluate_oof_survival_and_dca,
+    expand_with_weighted_variant_names,
     get_predictor_display_label,
     load_consensus_meta42_resources,
     load_multi_omic_cohort,
@@ -64,21 +66,6 @@ from tme_response import (
 )
 
 CliEvalMode = Literal["both", "loco", "repeated_cv", "holdout"]
-CliPresetOption = Literal[
-    "auto",
-    "simple_competitors",
-    "simple_with_weighted",
-    "comparators",
-    "supervised_panels",
-    "comparators_and_supervised",
-    "l2_panels",
-    "elasticnet_panels",
-    "rf_panels",
-    "all_weighted",
-    "paired_weighted",
-    "all_32",
-    "all_47",
-]
 
 
 class RunBenchmarkCliConfig(BaseModel):
@@ -86,7 +73,7 @@ class RunBenchmarkCliConfig(BaseModel):
 
     model_config = ConfigDict(frozen=True, arbitrary_types_allowed=True)
 
-    preset: CliPresetOption = "auto"
+    preset: ClassifierPreset = "all_32"
     target_classifiers: tuple[str, ...] = ()
     vs_simple: bool = False
     include_weighted_variants: bool = False
@@ -109,23 +96,31 @@ class RunBenchmarkCliConfig(BaseModel):
 
 
 def resolve_meta42_deconv_dir(explicit: Maybe[Path], repo_root: Path) -> Result[Path, str]:
-    """Locate Consensus-Meta42 single-cell deconvolution reference resources if available."""
-    env_data = os.environ.get("TME_DATA_DIR", "").strip()
-    candidates: list[Path] = []
+    """Locate Consensus-Meta42 single-cell deconvolution reference resources without silent path fallbacks."""
     match explicit:
         case Some(exp_path):
-            candidates.append(exp_path if exp_path.is_absolute() else repo_root / exp_path)
+            resolved_exp = exp_path if exp_path.is_absolute() else repo_root / exp_path
+            phi_3b = resolved_exp.parent / "3b_pan_cohort_unified_deconv_benchmark" / "unified_reference_phi_meta.parquet"
+            frac_3c = resolved_exp / "fractions" / "raw_instaprism_Consensus-Meta42_on_PanCancer-Combined.parquet"
+            return (
+                Success(resolved_exp)
+                if (phi_3b.exists() or frac_3c.exists())
+                else Failure(f"Consensus-Meta42 deconvolution resources were not found at explicit path '{resolved_exp}'.")
+            )
         case _:
             pass
 
-    if env_data:
-        candidates.append(Path(env_data) / "output/manuscript_pipeline/3c_iatlas_instaprism_milopy_benchmark")
-    candidates.extend([
+    env_data = os.environ.get("TME_DATA_DIR", "").strip()
+    candidates: list[Path] = [
+        *(
+            [Path(env_data) / "output/manuscript_pipeline/3c_iatlas_instaprism_milopy_benchmark"]
+            if env_data
+            else []
+        ),
         repo_root / "output/manuscript_pipeline/3c_iatlas_instaprism_milopy_benchmark",
         repo_root / "data/output/manuscript_pipeline/3c_iatlas_instaprism_milopy_benchmark",
         Path("/storage/halu/data/output/manuscript_pipeline/3c_iatlas_instaprism_milopy_benchmark"),
-    ])
-
+    ]
     for cand in candidates:
         phi_3b = cand.parent / "3b_pan_cohort_unified_deconv_benchmark" / "unified_reference_phi_meta.parquet"
         frac_3c = cand / "fractions" / "raw_instaprism_Consensus-Meta42_on_PanCancer-Combined.parquet"
@@ -183,69 +178,37 @@ def resolve_cli_classifiers(
     repo_root: Path,
 ) -> Result[tuple[BiomarkerClassifier, ...], str]:
     """Resolve the active classifier tuple from CLI flags (`--preset`, `--classifier`, `-w`, `--vs-simple`)."""
-    deconv_ids = {
-        DECONV_PREDICTOR_ID,
-        DECONV_HYBRID_PREDICTOR_ID,
-        ELASTICNET_DECONV_ID,
-        RF_DECONV_ID,
-    }
-    deconv_presets = (
-        "auto",
-        "all_32",
-        "all_47",
-        "elasticnet_panels",
-        "rf_panels",
-        "all_weighted",
-        "paired_weighted",
+    cleaned_targets = tuple(c.strip() for c in config.target_classifiers if c.strip())
+    candidate_targets = (
+        expand_with_weighted_variant_names(cleaned_targets)
+        if (cleaned_targets and config.include_weighted_variants)
+        else cleaned_targets
     )
     needs_deconv_attempt = (
-        config.preset in deconv_presets
-        or any(name in deconv_ids for name in config.target_classifiers)
+        (not cleaned_targets and config.preset in DECONV_PRESETS)
+        or any(name in DECONV_PREDICTOR_NAMES for name in candidate_targets)
+    )
+    deconv_res_result = (
+        resolve_meta42_deconv_dir(config.meta42_deconv_dir, repo_root).bind(load_consensus_meta42_resources)
+        if needs_deconv_attempt
+        else Failure("Deconvolution resources not requested.")
     )
     deconv_maybe: Maybe[DeconvClassifierResources] = (
-        load_optional_deconv_resources(config.meta42_deconv_dir, repo_root)
-        if needs_deconv_attempt
-        else Nothing
+        deconv_res_result.map(lambda res: Some(res)).value_or(Nothing)
     )
 
-    effective_preset: ClassifierPreset
-    match config.preset:
-        case "auto":
-            effective_preset = "all_32" if isinstance(deconv_maybe, Some) else "comparators"
-        case "simple_competitors":
-            effective_preset = "simple_competitors"
-        case "simple_with_weighted":
-            effective_preset = "simple_with_weighted"
-        case "comparators":
-            effective_preset = "comparators"
-        case "supervised_panels":
-            effective_preset = "supervised_panels"
-        case "comparators_and_supervised":
-            effective_preset = "comparators_and_supervised"
-        case "l2_panels":
-            effective_preset = "l2_panels"
-        case "elasticnet_panels":
-            effective_preset = "elasticnet_panels"
-        case "rf_panels":
-            effective_preset = "rf_panels"
-        case "all_weighted":
-            effective_preset = "all_weighted"
-        case "paired_weighted":
-            effective_preset = "paired_weighted"
-        case "all_32":
-            effective_preset = "all_32"
-        case "all_47":
-            effective_preset = "all_47"
-        case _ as unreachable:
-            assert_never(unreachable)
-
-    return resolve_classifier_selection(
-        preset=effective_preset,
-        target_names=config.target_classifiers,
+    selection_res = resolve_classifier_selection(
+        preset=config.preset,
+        target_names=cleaned_targets,
         include_simple_competitors=config.vs_simple,
         include_weighted_variants=config.include_weighted_variants,
         deconv_resources=deconv_maybe,
     )
+    match (selection_res, deconv_res_result):
+        case (Failure(sel_err), Failure(deconv_err)) if needs_deconv_attempt and "DeconvClassifierResources" in sel_err:
+            return Failure(f"{sel_err} ({deconv_err})")
+        case _:
+            return selection_res
 
 
 def load_trimmed_cohorts(
@@ -567,25 +530,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--preset",
         type=str,
-        choices=[
-            "auto",
-            "simple_competitors",
-            "simple_with_weighted",
-            "comparators",
-            "supervised_panels",
-            "comparators_and_supervised",
-            "l2_panels",
-            "elasticnet_panels",
-            "rf_panels",
-            "all_weighted",
-            "paired_weighted",
-            "all_32",
-            "all_47",
-        ],
-        default="auto",
+        choices=list(CLASSIFIER_PRESETS),
+        default="all_32",
         help=(
-            "Classifier family preset when --classifier is omitted (e.g. 'paired_weighted' for unweighted vs. "
-            "L2/ElasticNet/RF side-by-side, or 'simple_with_weighted' for fast simple markers + weighted panels)."
+            "Classifier family preset when --classifier is omitted (default: 'all_32'; fails explicitly if "
+            "Consensus-Meta42 resources are missing—use 'comparators' or 'simple_competitors' when running without them)."
         ),
     )
     parser.add_argument(
@@ -709,44 +658,30 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _parse_eval_mode(raw: str) -> CliEvalMode:
-    if raw == "loco":
-        return "loco"
-    if raw in ("cv", "repeated_cv"):
-        return "repeated_cv"
-    if raw == "holdout":
-        return "holdout"
-    return "both"
+_PRESET_ADAPTER: Final[TypeAdapter[ClassifierPreset]] = TypeAdapter(ClassifierPreset)
+_EVAL_MODE_ADAPTER: Final[TypeAdapter[CliEvalMode]] = TypeAdapter(CliEvalMode)
 
 
-def _parse_preset(raw: str) -> CliPresetOption:
-    match raw:
-        case "simple_competitors":
-            return "simple_competitors"
-        case "simple_with_weighted":
-            return "simple_with_weighted"
-        case "comparators":
-            return "comparators"
-        case "supervised_panels":
-            return "supervised_panels"
-        case "comparators_and_supervised":
-            return "comparators_and_supervised"
-        case "l2_panels":
-            return "l2_panels"
-        case "elasticnet_panels":
-            return "elasticnet_panels"
-        case "rf_panels":
-            return "rf_panels"
-        case "all_weighted":
-            return "all_weighted"
-        case "paired_weighted":
-            return "paired_weighted"
-        case "all_32":
-            return "all_32"
-        case "all_47":
-            return "all_47"
-        case _:
-            return "auto"
+def parse_eval_mode(raw: str) -> Result[CliEvalMode, str]:
+    """Validate `--eval-mode` without silent fallbacks, normalizing `'cv'` to `'repeated_cv'`."""
+    cleaned = "repeated_cv" if raw.strip() == "cv" else raw.strip()
+    try:
+        return Success(_EVAL_MODE_ADAPTER.validate_python(cleaned))
+    except ValidationError:
+        return Failure(
+            f"Invalid --eval-mode '{raw}'. Expected one of: both, loco, repeated_cv (or cv), holdout."
+        )
+
+
+def parse_preset(raw: str) -> Result[ClassifierPreset, str]:
+    """Validate `--preset` against `CLASSIFIER_PRESETS` without silent fallbacks."""
+    cleaned = raw.strip()
+    try:
+        return Success(_PRESET_ADAPTER.validate_python(cleaned))
+    except ValidationError:
+        return Failure(
+            f"Invalid --preset '{raw}'. Expected one of: {', '.join(CLASSIFIER_PRESETS)}."
+        )
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -767,16 +702,26 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("  " + ", ".join(DEFAULT_SIMPLE_COMPETITORS), flush=True)
         return 0
 
+    match (parse_preset(str(args.preset)), parse_eval_mode(str(args.eval_mode))):
+        case (Failure(preset_err), _):
+            print(f"Configuration error: {preset_err}", file=sys.stderr)
+            return 1
+        case (_, Failure(mode_err)):
+            print(f"Configuration error: {mode_err}", file=sys.stderr)
+            return 1
+        case (Success(valid_preset), Success(valid_eval_mode)):
+            pass
+
     strata_tuple = tuple(s.strip() for s in args.strata.split(",") if s.strip())
     selected_strata: Maybe[tuple[str, ...]] = Some(strata_tuple) if strata_tuple else Nothing
     out_dir = args.output_dir if args.output_dir.is_absolute() else repo_root / args.output_dir
 
     cfg = RunBenchmarkCliConfig(
-        preset=_parse_preset(str(args.preset)),
+        preset=valid_preset,
         target_classifiers=tuple(c.strip() for c in str(args.classifier).split(",") if c.strip()),
         vs_simple=bool(args.vs_simple),
         include_weighted_variants=bool(args.include_weighted_variants),
-        eval_mode=_parse_eval_mode(str(args.eval_mode)),
+        eval_mode=valid_eval_mode,
         cohort_ids=tuple(c.strip() for c in str(args.cohorts).split(",") if c.strip()),
         test_cohort_ids=tuple(c.strip() for c in str(args.test_cohorts).split(",") if c.strip()),
         selected_strata=selected_strata,
