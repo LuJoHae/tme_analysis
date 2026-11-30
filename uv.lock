@@ -4996,6 +4996,7 @@ dependencies = [
     { name = "scipy" },
     { name = "statsmodels" },
     { name = "tme-datasets" },
+    { name = "torch" },
     { name = "vl-convert-python" },
     { name = "xgboost" },
 ]
@@ -5013,6 +5014,7 @@ requires-dist = [
     { name = "scipy", specifier = ">=1.11.0" },
     { name = "statsmodels", specifier = ">=0.14.0" },
     { name = "tme-datasets", editable = "packages/tme_datasets" },
+    { name = "torch", specifier = ">=2.1.0" },
     { name = "vl-convert-python", specifier = ">=1.2.0" },
     { name = "xgboost", specifier = ">=2.1.0" },
 ]
