@@ -40,6 +40,7 @@ from .types import GeneIDType, HarmonizeMode, Modality
 from .paths import (
     find_dataset_h5ad,
     find_repo_root,
+    get_data_paths,
     get_manual_download_dir,
     get_preprocessed_h5ad_path,
     get_raw_dataset_dir,
@@ -151,12 +152,13 @@ def _dispatch_load(
     force_download: bool = False,
     subset: Mapping[str, str] | None = None,
     subsample_n: int | None = None,
+    data_dir: Maybe[Path] = Nothing,
 ) -> Result[ad.AnnData, str]:
     """Internal dispatch to dataset-specific loader using config-resolved paths."""
     canonical_id = resolve_dataset_id(dataset_id)
-    raw_dir = raw_dir or get_raw_dataset_dir(canonical_id, repo_root=root)
-    scratch_dir = get_scratch_dataset_dir(canonical_id, repo_root=root)
-    manual_dir = get_manual_download_dir(repo_root=root)
+    raw_dir = raw_dir or get_raw_dataset_dir(canonical_id, repo_root=root, data_dir=data_dir)
+    scratch_dir = get_scratch_dataset_dir(canonical_id, repo_root=root, data_dir=data_dir)
+    manual_dir = get_manual_download_dir(repo_root=root, data_dir=data_dir)
 
     match canonical_id:
         case "GSE120575":
@@ -444,7 +446,7 @@ def _dispatch_load(
             expected_file = manual_dir / f"{canonical_id}.h5ad"
             if expected_file.is_file() and expected_file.stat().st_size > 0:
                 return load_paper_h5ad(expected_file)
-            found = find_dataset_h5ad(canonical_id, repo_root=root)
+            found = find_dataset_h5ad(canonical_id, repo_root=root, data_dir=data_dir)
             match found:
                 case Some(h5ad_path):
                     return load_paper_h5ad(h5ad_path)
@@ -480,6 +482,7 @@ def load_dataset(
     batch_size: int = 25000,
     use_batched_processing: bool = True,
     include_all_layers: bool = False,
+    data_dir: Maybe[Path] = Nothing,
 ) -> Result[ad.AnnData, str]:
     """Load an individual single-cell or bulk dataset by its registered identifier.
 
@@ -539,7 +542,7 @@ def load_dataset(
 
     # Step 1: Fast path - load from preprocessed H5AD if available
     if not force_recompute and not force_download:
-        h5ad_found = find_dataset_h5ad(canonical_id, repo_root=root)
+        h5ad_found = find_dataset_h5ad(canonical_id, repo_root=root, data_dir=data_dir)
         match h5ad_found:
             case Some(h5ad_path):
                 size_mb = h5ad_path.stat().st_size / (1024 * 1024)
@@ -640,7 +643,7 @@ def load_dataset(
             Some(output_h5ad)
             if output_h5ad is not None
             else (
-                Some(get_preprocessed_h5ad_path(canonical_id, repo_root=root))
+                Some(get_preprocessed_h5ad_path(canonical_id, repo_root=root, data_dir=data_dir))
                 if cache_h5ad
                 else Nothing
             )
@@ -755,6 +758,7 @@ def load_dataset(
         force_download=force_download,
         subset=subset,
         subsample_n=subsample_n,
+        data_dir=data_dir,
     )
 
     # Step 3: Quality Control, Ensembl Normalization, Layer Standardization, and H5AD Serialization
@@ -762,14 +766,22 @@ def load_dataset(
         case Success(adata):
             adata.var_names_make_unique()
             should_cache = (cache_h5ad and not subset and subsample_n is None) or (output_h5ad is not None)
-            target_h5ad = output_h5ad if output_h5ad is not None else (get_preprocessed_h5ad_path(canonical_id, repo_root=root) if should_cache else None)
+            target_h5ad = (
+                output_h5ad
+                if output_h5ad is not None
+                else (
+                    get_preprocessed_h5ad_path(canonical_id, repo_root=root, data_dir=data_dir)
+                    if should_cache
+                    else None
+                )
+            )
 
             # 3a. Quality Control & Single-Cell Processing Pipeline
             spec = spec_maybe.unwrap()
             if apply_sc_pipeline:
                 from .preprocessing.pipeline import process_single_cell_dataset
 
-                plot_dir = root / f"output/reports/qc/{canonical_id}"
+                plot_dir = get_data_paths(repo_root=root, data_dir=data_dir).reports_dir / "qc" / canonical_id
                 pipe_res = process_single_cell_dataset(
                     adata,
                     spec=sc_pipeline_spec,

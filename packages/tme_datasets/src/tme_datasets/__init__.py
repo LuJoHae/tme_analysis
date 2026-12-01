@@ -66,6 +66,11 @@ from .paths import (
     get_raw_dataset_dir,
     get_reference_h5ad_path,
     get_scratch_dataset_dir,
+    is_cscs_environment,
+    is_store_path,
+    resolve_default_cscs_data_dir,
+    resolve_default_cscs_tmp_dir,
+    validate_no_store_io,
 )
 
 # Core types & models
@@ -449,6 +454,11 @@ __all__ = [
     "get_reference_h5ad_path",
     "find_cached_pseudobulk",
     "find_dataset_h5ad",
+    "is_cscs_environment",
+    "is_store_path",
+    "resolve_default_cscs_data_dir",
+    "resolve_default_cscs_tmp_dir",
+    "validate_no_store_io",
     # Types & Models
     "Modality",
     "HarmonizeMode",
