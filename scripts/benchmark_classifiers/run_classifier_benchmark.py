@@ -196,9 +196,10 @@ def resolve_meta42_deconv_dir(
         case _:
             pass
 
-    effective_data_maybe: Maybe[Path] = data_root
-    match effective_data_maybe:
-        case Nothing:
+    match data_root:
+        case Some(_):
+            effective_data_maybe: Maybe[Path] = data_root
+        case _:
             env_data = os.environ.get("TME_DATA_DIR", "").strip()
             env_scratch = os.environ.get("SCRATCH", "").strip()
             effective_data_maybe = (
@@ -206,8 +207,6 @@ def resolve_meta42_deconv_dir(
                 if env_data
                 else (Some(Path(env_scratch) / "data") if env_scratch else Nothing)
             )
-        case _:
-            pass
 
     data_candidates: tuple[Path, ...] = effective_data_maybe.map(
         lambda d_root: (
