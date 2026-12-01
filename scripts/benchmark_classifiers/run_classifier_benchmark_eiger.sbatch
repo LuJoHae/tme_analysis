@@ -32,5 +32,5 @@ export POLARS_MAX_THREADS="${SLURM_CPUS_PER_TASK:-8}"
 mkdir -p "$TMPDIR" "$MPLCONFIGDIR" "$NUMBA_CACHE_DIR" "$TME_DATA_DIR/output/classifier_benchmark"
 
 uv run --no-sync python scripts/benchmark_classifiers/run_classifier_benchmark.py \
-    --preset all_32 \
-    --eval-mode both
+    --preset simple_competitors \
+    --eval-mode repeated_cv
