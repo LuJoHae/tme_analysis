@@ -119,7 +119,7 @@ def validate_cscs_slurm_execution(
         else Failure(
             "Direct compute execution on CSCS Eiger login nodes is prohibited. "
             "Submit via SLURM instead:\n"
-            "  bash scripts/benchmark_classifiers/run_classifier_benchmark_eiger.sbatch [ARGS...]"
+            "  sbatch -o \"$SCRATCH/slurm_logs/%x_%j.out\" scripts/benchmark_classifiers/run_classifier_benchmark_eiger.sbatch"
         )
     )
 
