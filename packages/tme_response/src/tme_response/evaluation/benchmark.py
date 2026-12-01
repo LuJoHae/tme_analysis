@@ -905,6 +905,7 @@ def run_multi_cohort_benchmark(
     config: BenchmarkConfig = BenchmarkConfig(mode=EvaluationMode.LOCO),
     stratum_config: StratumFilterConfig = StratumFilterConfig(),
     repo_root: Maybe[Path] = Nothing,
+    data_dir: Maybe[Path] = Nothing,
 ) -> Result[pl.DataFrame, str]:
     """Load cohorts by ID, trim to required genes, and execute strict out-of-sample benchmarking."""
     clf_seq: Sequence[BiomarkerClassifier] = classifiers.value_or(build_comparator_classifiers())
@@ -913,9 +914,9 @@ def run_multi_cohort_benchmark(
     loaded: list[MultiOmicCohort] = []
     for cid in cohort_ids:
         load_res = (
-            load_multi_omic_cohort(cid, repo_root=repo_root.unwrap(), filter_baseline=False)
+            load_multi_omic_cohort(cid, repo_root=repo_root.unwrap(), filter_baseline=False, data_dir=data_dir)
             if isinstance(repo_root, Some)
-            else load_multi_omic_cohort(cid, filter_baseline=False)
+            else load_multi_omic_cohort(cid, filter_baseline=False, data_dir=data_dir)
         )
         match load_res:
             case Success(full_c):

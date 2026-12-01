@@ -123,6 +123,7 @@ def load_multi_omic_cohort(
     cohort_id: str,
     repo_root: Path | None = None,
     filter_baseline: bool = True,
+    data_dir: Maybe[Path] = Nothing,
 ) -> Result[MultiOmicCohort, str]:
     """Load a synchronized bulk multi-omic cohort from tme_datasets.
 
@@ -136,7 +137,7 @@ def load_multi_omic_cohort(
     canonical_id = resolve_dataset_id(cohort_id)
 
     # 1. Load AnnData from tme_datasets (preserve HUGO gene symbols for signatures)
-    match load_dataset(cohort_id, base_dir=root, normalize_ensembl=False):
+    match load_dataset(cohort_id, base_dir=root, normalize_ensembl=False, data_dir=data_dir):
         case Failure(err):
             return Failure(f"Failed to load dataset '{cohort_id}': {err}")
         case Success(raw_adata):
@@ -230,7 +231,7 @@ def load_multi_omic_cohort(
     ])
 
     # 5. Extract genomic data from raw download cache if present, with .obs TMB fallback
-    raw_dir = get_raw_dataset_dir(canonical_id, repo_root=root)
+    raw_dir = get_raw_dataset_dir(canonical_id, repo_root=root, data_dir=data_dir)
     tmb_scores: Maybe[pl.DataFrame] = Nothing
     driver_mutations: Maybe[pl.DataFrame] = Nothing
     cna_scores: Maybe[pl.DataFrame] = Nothing
