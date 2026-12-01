@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 from pathlib import Path
+import subprocess
 from typing import get_args
 import xml.etree.ElementTree as ET
+import anndata as ad
 import numpy as np
+import pandas as pd
 import polars as pl
+import pytest
 from hypothesis import given, settings, strategies as st
 from returns.maybe import Nothing, Some
 from returns.result import Failure, Success
@@ -17,14 +21,18 @@ from scripts.benchmark_classifiers.plot_classifier_benchmark import (
     execute_plotting_cli,
 )
 from scripts.benchmark_classifiers.run_classifier_benchmark import (
+    REPO_ROOT,
     RunBenchmarkCliConfig,
     build_arg_parser,
     build_catalog_dataframe,
     execute_benchmark_cli,
     format_leaderboard_summary,
+    main as run_benchmark_main,
     parse_eval_mode,
     parse_preset,
+    resolve_benchmark_output_dir,
     resolve_cli_classifiers,
+    validate_cscs_slurm_execution,
 )
 from tme_response import (
     CLASSIFIER_PRESETS,
@@ -674,6 +682,227 @@ def test_example_pytorch_classifier_integration_contract() -> None:
             assert np.allclose(p0_batch[col].to_numpy(), p0_pert[col].to_numpy(), atol=1e-11)
 
     _check_example_peer_invariance()
+
+
+@settings(max_examples=40, deadline=None)
+@given(
+    is_cscs=st.booleans(),
+    list_only=st.booleans(),
+    slurm_job_id=st.text(max_size=12),
+    slurm_step_id=st.text(max_size=12),
+)
+def test_property_cscs_slurm_execution_guard(
+    is_cscs: bool,
+    list_only: bool,
+    slurm_job_id: str,
+    slurm_step_id: str,
+) -> None:
+    """On CSCS Eiger, non-listing execution succeeds iff SLURM_JOB_ID or SLURM_STEP_ID is non-blank."""
+    res = validate_cscs_slurm_execution(
+        is_cscs=is_cscs,
+        env={"SLURM_JOB_ID": slurm_job_id, "SLURM_STEP_ID": slurm_step_id},
+        list_only=list_only,
+    )
+    expected_ok = (not is_cscs) or list_only or bool(slurm_job_id.strip() or slurm_step_id.strip())
+    if expected_ok:
+        assert isinstance(res, Success)
+    else:
+        assert isinstance(res, Failure)
+        assert "SLURM" in res.failure()
+
+
+def test_eiger_store_repo_and_scratch_data_end_to_end_cli(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Verify CLI runs cleanly from a $STORE repo checkout reading $SCRATCH/data and writing only to $SCRATCH."""
+    from tme_datasets.paths import get_data_paths
+
+    store_base = tmp_path / "capstor_store"
+    store_repo = store_base / "repos" / "tme_analysis"
+    (store_repo / "config").mkdir(parents=True)
+    (store_repo / "packages").mkdir(parents=True)
+    (store_repo / "pyproject.toml").write_text('[project]\nname = "tme_analysis"\n', encoding="utf-8")
+    (store_repo / "config" / "data_paths.toml").write_text(
+        (REPO_ROOT / "config" / "data_paths.toml").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+
+    scratch_base = tmp_path / "scratch_eiger"
+    scratch_data = scratch_base / "data"
+    prep_dir = scratch_data / "preprocessed"
+    prep_dir.mkdir(parents=True)
+
+    # Serialize the 3 synthetic cohorts as preprocessed H5ADs in $SCRATCH/data/preprocessed
+    for cohort in _make_synthetic_cohorts():
+        genes = [c for c in cohort.expression_tpm.columns if c != "sample_id"]
+        x_mat = cohort.expression_tpm.select(genes).to_numpy().astype(np.float32)
+        obs_pd = cohort.clinical_annotations.to_pandas().set_index("sample_id", drop=False)
+        if isinstance(cohort.tmb_scores, Some):
+            tmb_map = dict(
+                zip(
+                    cohort.tmb_scores.unwrap()["sample_id"].to_list(),
+                    cohort.tmb_scores.unwrap()["tmb_per_mb"].to_list(),
+                )
+            )
+            obs_pd["TMB_NONSYNONYMOUS"] = [float(tmb_map.get(str(sid), np.nan)) for sid in obs_pd.index]
+        var_pd = pd.DataFrame({"gene_name": genes}, index=genes)
+        adata = ad.AnnData(
+            X=x_mat,
+            obs=obs_pd,
+            var=var_pd,
+            uns={"is_raw_counts": False, "expression_type": "linear_normalized", "normalization_method": "TPM"},
+        )
+        adata.obs_names.name = None
+        adata.var_names.name = None
+        adata.write_h5ad(prep_dir / f"{cohort.cohort_id}.h5ad")
+
+    store_files_before = sorted(p.relative_to(store_base) for p in store_base.rglob("*"))
+
+    monkeypatch.delenv("TME_DATA_DIR", raising=False)
+    monkeypatch.delenv("SLURM_JOB_ID", raising=False)
+    monkeypatch.delenv("SLURM_STEP_ID", raising=False)
+    monkeypatch.setenv("STORE", str(store_base))
+    monkeypatch.setenv("SCRATCH", str(scratch_base))
+    monkeypatch.setenv("CLUSTER_NAME", "eiger")
+    monkeypatch.chdir(store_repo)
+
+    # 1. Login-node guard: --list-classifiers is permitted, but benchmark compute is blocked without SLURM_JOB_ID
+    assert run_benchmark_main(["--list-classifiers"]) == 0
+    assert run_benchmark_main(["--classifier", "Gene_CXCL9", "--eval-mode", "loco"]) == 1
+
+    # 2. Under SLURM allocation: output paths targeting $STORE are rejected
+    monkeypatch.setenv("SLURM_JOB_ID", "424242")
+    dp_cfg = get_data_paths(repo_root=store_repo)
+    assert isinstance(
+        resolve_benchmark_output_dir(Some(store_base / "forbidden_out"), store_repo, dp_cfg, is_cscs=True),
+        Failure,
+    )
+    assert run_benchmark_main([
+        "--classifier",
+        "Gene_CXCL9",
+        "--eval-mode",
+        "loco",
+        "-o",
+        str(store_base / "forbidden_out"),
+    ]) == 1
+
+    # 3. Standard SLURM execution from $STORE repo defaults data to $SCRATCH/data and output to $SCRATCH/data/output/classifier_benchmark
+    exit_code = run_benchmark_main([
+        "--classifier",
+        "Gene_CXCL9",
+        "--vs-simple",
+        "--eval-mode",
+        "loco",
+        "--cohorts",
+        "Hugo-iAtlas,Riaz-iAtlas,McDermott-iAtlas",
+        "--strata",
+        "Pre_Standard",
+        "--n-bootstrap",
+        "20",
+    ])
+    assert exit_code == 0
+
+    expected_out = scratch_data / "output" / "classifier_benchmark"
+    assert (expected_out / "benchmark_metrics.parquet").is_file()
+    assert (expected_out / "meta_analytic_summary.parquet").is_file()
+    metrics_df = pl.read_parquet(expected_out / "benchmark_metrics.parquet")
+    assert "Gene_CXCL9" in set(metrics_df["predictor_name"].to_list())
+    assert "TMB_Genomic" in set(metrics_df["predictor_name"].to_list())
+
+    # Zero files created inside $STORE
+    store_files_after = sorted(p.relative_to(store_base) for p in store_base.rglob("*"))
+    assert store_files_after == store_files_before
+
+
+def test_eiger_sbatch_launcher_syntax_and_login_submission(tmp_path: Path) -> None:
+    """Verify bash syntax, --wrapper-help, $STORE path rejection, and sbatch argument forwarding."""
+    sbatch_script = REPO_ROOT / "scripts" / "benchmark_classifiers" / "run_classifier_benchmark_eiger.sbatch"
+    assert sbatch_script.is_file()
+
+    syntax_chk = subprocess.run(["bash", "-n", str(sbatch_script)], capture_output=True, text=True, check=False)
+    assert syntax_chk.returncode == 0, syntax_chk.stderr
+
+    help_chk = subprocess.run(
+        ["bash", str(sbatch_script), "--wrapper-help"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert help_chk.returncode == 0
+    assert "SLURM_ACCOUNT" in help_chk.stdout
+
+    # Mock sbatch and uv in an isolated $STORE + $SCRATCH layout to verify login-node self-submission
+    mock_bin = tmp_path / "bin"
+    mock_bin.mkdir()
+    captured_args_file = tmp_path / "sbatch_captured.txt"
+    mock_sbatch = mock_bin / "sbatch"
+    mock_sbatch.write_text(
+        f'#!/usr/bin/env bash\nprintf "%s\\n" "$@" > "{captured_args_file}"\necho "Submitted batch job 999001"\n',
+        encoding="utf-8",
+    )
+    mock_sbatch.chmod(0o755)
+
+    mock_uv = mock_bin / "uv"
+    mock_uv.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    mock_uv.chmod(0o755)
+
+    store_dir = tmp_path / "store_root"
+    scratch_dir = tmp_path / "scratch_root"
+    venv_bin = scratch_dir / ".venvs" / "tme_analysis" / "bin"
+    venv_bin.mkdir(parents=True)
+    fake_py = venv_bin / "python"
+    fake_py.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    fake_py.chmod(0o755)
+
+    base_env = {
+        "PATH": f"{mock_bin}:/usr/bin:/bin",
+        "USER": "testuser",
+        "HOME": str(tmp_path),
+        "STORE": str(store_dir),
+        "SCRATCH": str(scratch_dir),
+        "REPO_ROOT": str(REPO_ROOT),
+    }
+
+    # Missing $SCRATCH/data must fail pre-flight before invoking sbatch
+    missing_data_run = subprocess.run(
+        ["bash", str(sbatch_script), "--classifier", "Gene_CXCL9"],
+        env=base_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert missing_data_run.returncode != 0
+    assert not captured_args_file.exists()
+
+    # Create $SCRATCH/data and verify TME_DATA_DIR inside $STORE is rejected
+    (scratch_dir / "data").mkdir(parents=True)
+    bad_store_env = {**base_env, "TME_DATA_DIR": str(store_dir / "data")}
+    store_data_run = subprocess.run(
+        ["bash", str(sbatch_script), "--classifier", "Gene_CXCL9"],
+        env=bad_store_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert store_data_run.returncode != 0
+    assert "cannot reside on persistent $STORE" in store_data_run.stderr
+
+    # Valid pre-flight submits via sbatch with em25/normal, $SCRATCH/slurm_logs, and forwarded CLI args
+    ok_run = subprocess.run(
+        ["bash", str(sbatch_script), "--classifier", "Gene_CXCL9", "--vs-simple", "--eval-mode", "loco"],
+        env=base_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert ok_run.returncode == 0, ok_run.stderr
+    sbatch_args = captured_args_file.read_text(encoding="utf-8").splitlines()
+    assert "-A" in sbatch_args and "em25" in sbatch_args
+    assert "-p" in sbatch_args and "normal" in sbatch_args
+    assert any(str(scratch_dir / "slurm_logs") in arg for arg in sbatch_args)
+    assert sbatch_args[-5:] == ["--classifier", "Gene_CXCL9", "--vs-simple", "--eval-mode", "loco"]
+
 
 
 

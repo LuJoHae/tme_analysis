@@ -254,3 +254,106 @@ def test_manuscript_pipeline_output_root_store_guard(monkeypatch: pytest.MonkeyP
     with pytest.raises(RuntimeError, match="Direct compute output to persistent \\$STORE"):
         pipeline_output_root()
 
+
+def test_store_repo_root_with_scratch_data_resolution(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Verify a repo checkout inside $STORE resolves all runtime data/caches/overrides under $SCRATCH/data."""
+    from tme_datasets.paths import (
+        is_store_path,
+        resolve_default_cscs_data_dir,
+    )
+
+    store_base = tmp_path / "capstor_store"
+    store_repo = store_base / "projects" / "tme_analysis"
+    (store_repo / "config").mkdir(parents=True)
+    (store_repo / "packages").mkdir(parents=True)
+    (store_repo / "pyproject.toml").write_text('[project]\nname = "tme_analysis"\n', encoding="utf-8")
+    real_toml = (find_repo_root() / "config" / "data_paths.toml").read_text(encoding="utf-8")
+    (store_repo / "config" / "data_paths.toml").write_text(real_toml, encoding="utf-8")
+
+    scratch_base = tmp_path / "iopsstor_scratch"
+    scratch_data = scratch_base / "data"
+    (scratch_data / "preprocessed").mkdir(parents=True)
+    (scratch_data / "manual_download").mkdir(parents=True)
+    (scratch_data / "raw" / "Hugo-iAtlas").mkdir(parents=True)
+
+    rng = np.random.default_rng(11)
+    dummy = ad.AnnData(X=rng.poisson(1.0, size=(5, 4)).astype(np.float32))
+    hugo_h5ad = scratch_data / "preprocessed" / "Hugo-iAtlas.h5ad"
+    maynard_h5ad = scratch_data / "manual_download" / "Maynard_NSCLC.h5ad"
+    dummy.write_h5ad(hugo_h5ad)
+    dummy.write_h5ad(maynard_h5ad)
+
+    monkeypatch.delenv("TME_DATA_DIR", raising=False)
+    monkeypatch.setenv("STORE", str(store_base))
+    monkeypatch.setenv("SCRATCH", str(scratch_base))
+
+    assert is_store_path(store_repo)
+    assert not is_store_path(scratch_data)
+    assert resolve_default_cscs_data_dir().resolve() == scratch_data.resolve()
+
+    cfg = get_data_paths(repo_root=store_repo)
+    assert cfg.repo_root == store_repo.resolve()
+    assert cfg.data_root == scratch_data.resolve()
+    assert cfg.preprocessed_dir == (scratch_data / "preprocessed").resolve()
+    assert cfg.raw_dir == (scratch_data / "raw").resolve()
+    assert cfg.output_dir == (scratch_data / "output").resolve()
+    assert cfg.tmp_dir == (scratch_base / "tmp").resolve()
+
+    found_hugo = find_dataset_h5ad("Hugo-iAtlas", repo_root=store_repo)
+    assert isinstance(found_hugo, Some)
+    assert found_hugo.unwrap() == hugo_h5ad.resolve()
+
+    # Maynard_NSCLC uses [paths.overrides] = "data/manual_download/Maynard_NSCLC.h5ad"
+    found_maynard = find_dataset_h5ad("Maynard_NSCLC", repo_root=store_repo)
+    assert isinstance(found_maynard, Some)
+    assert found_maynard.unwrap() == maynard_h5ad.resolve()
+
+    assert get_raw_dataset_dir("Hugo-iAtlas", repo_root=store_repo) == (scratch_data / "raw" / "Hugo-iAtlas").resolve()
+
+    with pytest.raises(ValueError, match="Direct runtime read/write to persistent \\$STORE"):
+        get_data_paths(repo_root=store_repo, data_dir=Some(store_base / "bad_data"))
+
+
+def test_property_store_path_and_cscs_scratch_data_priority() -> None:
+    """Property-based verification of $STORE boundary checks and TME_DATA_DIR > $SCRATCH/data precedence."""
+    from hypothesis import given, settings, strategies as st
+    from tme_datasets.paths import (
+        DEFAULT_CSCS_SCRATCH_DATA_DIR,
+        is_store_path,
+        resolve_default_cscs_data_dir,
+    )
+
+    seg_st = st.from_regex(r"[a-zA-Z0-9_-]{1,12}", fullmatch=True)
+
+    @settings(max_examples=35, deadline=None)
+    @given(
+        store_segments=st.lists(seg_st, min_size=1, max_size=4),
+        scratch_user=seg_st,
+        has_tme_data_dir=st.booleans(),
+    )
+    def _check(store_segments: list[str], scratch_user: str, has_tme_data_dir: bool) -> None:
+        custom_store = Path("/tmp/prop_store_root")
+        nested_repo = custom_store.joinpath(*store_segments)
+        scratch_root = Path("/iopsstor/scratch/cscs") / scratch_user
+        env_map: dict[str, str] = {
+            "STORE": str(custom_store),
+            "SCRATCH": str(scratch_root),
+        }
+        if has_tme_data_dir:
+            env_map["TME_DATA_DIR"] = str(scratch_root / "custom_data")
+
+        assert is_store_path(nested_repo, env=env_map)
+        assert is_store_path(Path("/capstor/store/cscs/empa/em25") / scratch_user, env=env_map)
+        assert not is_store_path(scratch_root / "data", env=env_map)
+
+        resolved_data = resolve_default_cscs_data_dir(env=env_map)
+        expected = (scratch_root / "custom_data") if has_tme_data_dir else (scratch_root / "data")
+        assert resolved_data == expected
+        assert resolve_default_cscs_data_dir(env={}) == DEFAULT_CSCS_SCRATCH_DATA_DIR
+
+    _check()
+
+
