@@ -31,7 +31,13 @@ for _extra_path in (
     if str(_extra_path) not in sys.path:
         sys.path.insert(0, str(_extra_path))
 
-from tme_datasets.paths import find_repo_root
+from tme_datasets.paths import (
+    DataPathsConfig,
+    find_repo_root,
+    get_data_paths,
+    is_cscs_environment,
+    is_store_path,
+)
 from tme_response import (
     CLASSIFIER_PRESETS,
     DECONV_PREDICTOR_NAMES,
@@ -80,6 +86,7 @@ class RunBenchmarkCliConfig(BaseModel):
     cohort_ids: tuple[str, ...] = DEFAULT_IATLAS_COHORTS
     test_cohort_ids: tuple[str, ...] = ()
     selected_strata: Maybe[tuple[str, ...]] = Nothing
+    data_dir: Maybe[Path] = Nothing
     meta42_deconv_dir: Maybe[Path] = Nothing
     output_dir: Path = Path("output/classifier_benchmark")
     n_bootstrap: int = 1000
@@ -94,17 +101,93 @@ class RunBenchmarkCliConfig(BaseModel):
     perturbation_bootstrap: int = 200
 
 
+def validate_cscs_slurm_execution(
+    is_cscs: bool,
+    env: Mapping[str, str],
+    list_only: bool,
+) -> Result[bool, str]:
+    """Require an active SLURM allocation (`SLURM_JOB_ID` / `SLURM_STEP_ID`) for compute runs on CSCS Eiger."""
+    if not is_cscs or list_only:
+        return Success(True)
+    has_slurm = bool(
+        env.get("SLURM_JOB_ID", "").strip()
+        or env.get("SLURM_STEP_ID", "").strip()
+    )
+    return (
+        Success(True)
+        if has_slurm
+        else Failure(
+            "Direct compute execution on CSCS Eiger login nodes is prohibited. "
+            "Submit via SLURM instead:\n"
+            "  bash scripts/benchmark_classifiers/run_classifier_benchmark_eiger.sbatch [ARGS...]"
+        )
+    )
+
+
+def resolve_effective_data_paths(
+    explicit_data_dir: Maybe[Path],
+    repo_root: Path,
+) -> Result[DataPathsConfig, str]:
+    """Resolve `DataPathsConfig` cleanly, capturing `$STORE` runtime I/O violations as `Failure`."""
+    resolved_explicit: Maybe[Path] = explicit_data_dir.map(
+        lambda p: p if p.is_absolute() else (repo_root / p).resolve()
+    )
+    try:
+        return Success(get_data_paths(repo_root=repo_root, data_dir=resolved_explicit))
+    except ValueError as exc:
+        return Failure(str(exc))
+
+
+def resolve_benchmark_output_dir(
+    explicit_output_dir: Maybe[Path],
+    repo_root: Path,
+    data_paths: DataPathsConfig,
+    is_cscs: bool,
+    env: Mapping[str, str] | None = None,
+) -> Result[Path, str]:
+    """Resolve benchmark output directory, defaulting to `$SCRATCH/data/output/classifier_benchmark` on CSCS/`$STORE`."""
+    use_scratch_root = is_cscs or is_store_path(repo_root, env=env)
+    match explicit_output_dir:
+        case Some(exp_out):
+            base_anchor = data_paths.data_root if use_scratch_root else repo_root
+            resolved_out = exp_out.resolve() if exp_out.is_absolute() else (base_anchor / exp_out).resolve()
+        case _:
+            resolved_out = (
+                (data_paths.output_dir / "classifier_benchmark").resolve()
+                if use_scratch_root
+                else (repo_root / "output" / "classifier_benchmark").resolve()
+            )
+    return (
+        Failure(
+            f"Benchmark output directory '{resolved_out}' cannot reside on persistent $STORE. "
+            f"Write outputs to $SCRATCH (e.g. '{data_paths.output_dir / 'classifier_benchmark'}')."
+        )
+        if is_store_path(resolved_out, env=env)
+        else Success(resolved_out)
+    )
+
+
 def _has_meta42_deconv_files(cand: Path) -> bool:
     phi_3b = cand.parent / "3b_pan_cohort_unified_deconv_benchmark" / "unified_reference_phi_meta.parquet"
     frac_3c = cand / "fractions" / "raw_instaprism_Consensus-Meta42_on_PanCancer-Combined.parquet"
     return phi_3b.exists() or frac_3c.exists()
 
 
-def resolve_meta42_deconv_dir(explicit: Maybe[Path], repo_root: Path) -> Result[Path, str]:
+def resolve_meta42_deconv_dir(
+    explicit: Maybe[Path],
+    repo_root: Path,
+    data_root: Maybe[Path] = Nothing,
+) -> Result[Path, str]:
     """Locate Consensus-Meta42 single-cell deconvolution reference resources without silent path fallbacks."""
+    repo_in_store = is_store_path(repo_root)
     match explicit:
         case Some(exp_path):
-            resolved_exp = exp_path if exp_path.is_absolute() else repo_root / exp_path
+            anchor = data_root.value_or(repo_root) if repo_in_store else repo_root
+            resolved_exp = exp_path if exp_path.is_absolute() else anchor / exp_path
+            if is_store_path(resolved_exp):
+                return Failure(
+                    f"Consensus-Meta42 deconvolution path '{resolved_exp}' cannot reside on persistent $STORE."
+                )
             return (
                 Success(resolved_exp)
                 if _has_meta42_deconv_files(resolved_exp)
@@ -113,19 +196,41 @@ def resolve_meta42_deconv_dir(explicit: Maybe[Path], repo_root: Path) -> Result[
         case _:
             pass
 
-    env_data = os.environ.get("TME_DATA_DIR", "").strip()
-    candidates: list[Path] = [
-        *(
-            [Path(env_data) / "output/manuscript_pipeline/3c_iatlas_instaprism_milopy_benchmark"]
-            if env_data
-            else []
-        ),
-        repo_root / "output/manuscript_pipeline/3c_iatlas_instaprism_milopy_benchmark",
-        repo_root / "data/output/manuscript_pipeline/3c_iatlas_instaprism_milopy_benchmark",
-        Path("/storage/halu/data/output/manuscript_pipeline/3c_iatlas_instaprism_milopy_benchmark"),
-    ]
-    for cand in candidates:
-        if _has_meta42_deconv_files(cand):
+    effective_data_maybe: Maybe[Path] = data_root
+    match effective_data_maybe:
+        case Nothing:
+            env_data = os.environ.get("TME_DATA_DIR", "").strip()
+            env_scratch = os.environ.get("SCRATCH", "").strip()
+            effective_data_maybe = (
+                Some(Path(env_data))
+                if env_data
+                else (Some(Path(env_scratch) / "data") if env_scratch else Nothing)
+            )
+        case _:
+            pass
+
+    data_candidates: tuple[Path, ...] = effective_data_maybe.map(
+        lambda d_root: (
+            d_root / "output/manuscript_pipeline/3c_iatlas_instaprism_milopy_benchmark",
+            d_root / "manuscript_pipeline/3c_iatlas_instaprism_milopy_benchmark",
+        )
+    ).value_or(())
+    repo_candidates: tuple[Path, ...] = (
+        ()
+        if repo_in_store
+        else (
+            repo_root / "output/manuscript_pipeline/3c_iatlas_instaprism_milopy_benchmark",
+            repo_root / "data/output/manuscript_pipeline/3c_iatlas_instaprism_milopy_benchmark",
+        )
+    )
+    local_candidates: tuple[Path, ...] = (
+        ()
+        if is_cscs_environment()
+        else (Path("/storage/halu/data/output/manuscript_pipeline/3c_iatlas_instaprism_milopy_benchmark"),)
+    )
+
+    for cand in (*data_candidates, *repo_candidates, *local_candidates):
+        if not is_store_path(cand) and _has_meta42_deconv_files(cand):
             return Success(cand)
     return Failure("Consensus-Meta42 deconvolution resources were not found on disk.")
 
@@ -133,10 +238,11 @@ def resolve_meta42_deconv_dir(explicit: Maybe[Path], repo_root: Path) -> Result[
 def load_optional_deconv_resources(
     explicit_meta42_deconv: Maybe[Path],
     repo_root: Path,
+    data_root: Maybe[Path] = Nothing,
 ) -> Maybe[DeconvClassifierResources]:
     """Load DeconvClassifierResources as `Some(...)` when present on disk, or `Nothing` otherwise."""
     return (
-        resolve_meta42_deconv_dir(explicit_meta42_deconv, repo_root)
+        resolve_meta42_deconv_dir(explicit_meta42_deconv, repo_root, data_root=data_root)
         .bind(load_consensus_meta42_resources)
         .map(lambda res: Some(res))
         .value_or(Nothing)
@@ -179,7 +285,9 @@ def resolve_cli_classifiers(
         or any(name in DECONV_PREDICTOR_NAMES for name in candidate_targets)
     )
     deconv_res_result = (
-        resolve_meta42_deconv_dir(config.meta42_deconv_dir, repo_root).bind(load_consensus_meta42_resources)
+        resolve_meta42_deconv_dir(config.meta42_deconv_dir, repo_root, data_root=config.data_dir).bind(
+            load_consensus_meta42_resources
+        )
         if needs_deconv_attempt
         else Failure("Deconvolution resources not requested.")
     )
@@ -205,11 +313,12 @@ def load_trimmed_cohorts(
     cohort_ids: Sequence[str],
     required_genes: frozenset[str],
     repo_root: Path,
+    data_dir: Maybe[Path] = Nothing,
 ) -> tuple[MultiOmicCohort, ...]:
     """Load requested cohorts and trim expression matrices strictly to `required_genes`."""
     loaded: list[MultiOmicCohort] = []
     for cid in cohort_ids:
-        match load_multi_omic_cohort(cid, repo_root=repo_root, filter_baseline=False):
+        match load_multi_omic_cohort(cid, repo_root=repo_root, filter_baseline=False, data_dir=data_dir):
             case Failure(err):
                 print(f"  [SKIPPED] Could not load '{cid}': {err}", flush=True)
             case Success(full_cohort):
@@ -523,6 +632,12 @@ def execute_benchmark_cli(
     if not classifiers:
         return Failure("No classifiers selected for evaluation.")
 
+    if is_store_path(config.output_dir):
+        return Failure(
+            f"Benchmark output directory '{config.output_dir}' cannot reside on persistent $STORE. "
+            "Write outputs to $SCRATCH instead."
+        )
+
     match _resolve_suite_specs(config, cohorts, holdout_test_cohorts):
         case Failure(spec_err):
             return Failure(spec_err)
@@ -624,6 +739,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Optional comma-separated clinical strata (e.g. 'Pre_Standard,Pre_Extreme'; empty = all valid strata).",
     )
     parser.add_argument(
+        "--data-dir",
+        type=Path,
+        default=None,
+        help=(
+            "Optional runtime data root override (defaults to $TME_DATA_DIR, "
+            "$SCRATCH/data on CSCS Eiger, or <repo_root>/data locally)."
+        ),
+    )
+    parser.add_argument(
         "--meta42-deconv-dir",
         type=Path,
         default=None,
@@ -633,8 +757,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "-o",
         "--output-dir",
         type=Path,
-        default=Path("output/classifier_benchmark"),
-        help="Output directory for .parquet and .csv benchmark results (default: output/classifier_benchmark).",
+        default=None,
+        help=(
+            "Output directory for .parquet and .csv benchmark results "
+            "(defaults to $SCRATCH/data/output/classifier_benchmark on CSCS Eiger, or output/classifier_benchmark locally)."
+        ),
     )
     parser.add_argument(
         "--n-bootstrap",
@@ -729,12 +856,42 @@ def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint returning POSIX exit status."""
     args = build_arg_parser().parse_args(argv)
     repo_root = find_repo_root()
+    is_cscs = is_cscs_environment() or is_store_path(repo_root)
+
+    match validate_cscs_slurm_execution(
+        is_cscs=is_cscs,
+        env=os.environ,
+        list_only=bool(args.list_classifiers),
+    ):
+        case Failure(slurm_err):
+            print(f"Environment error: {slurm_err}", file=sys.stderr)
+            return 1
+        case Success(_):
+            pass
+
+    explicit_data_maybe: Maybe[Path] = (
+        Some(args.data_dir) if args.data_dir is not None else Nothing
+    )
     meta42_deconv_maybe: Maybe[Path] = (
         Some(args.meta42_deconv_dir) if args.meta42_deconv_dir is not None else Nothing
     )
+    explicit_out_maybe: Maybe[Path] = (
+        Some(args.output_dir) if args.output_dir is not None else Nothing
+    )
+
+    match resolve_effective_data_paths(explicit_data_maybe, repo_root):
+        case Failure(dp_err):
+            print(f"Data path error: {dp_err}", file=sys.stderr)
+            return 1
+        case Success(data_paths):
+            pass
 
     if args.list_classifiers:
-        deconv_opt = load_optional_deconv_resources(meta42_deconv_maybe, repo_root)
+        deconv_opt = load_optional_deconv_resources(
+            meta42_deconv_maybe,
+            repo_root,
+            data_root=Some(data_paths.data_root),
+        )
         catalog_df = build_catalog_dataframe(deconv_opt)
         print("=== Registered tme_response Benchmark Classifiers ===", flush=True)
         with pl.Config(tbl_rows=140, tbl_cols=10, tbl_width_chars=150):
@@ -753,9 +910,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         case (Success(valid_preset), Success(valid_eval_mode)):
             pass
 
+    match resolve_benchmark_output_dir(
+        explicit_output_dir=explicit_out_maybe,
+        repo_root=repo_root,
+        data_paths=data_paths,
+        is_cscs=is_cscs,
+    ):
+        case Failure(out_err):
+            print(f"Output path error: {out_err}", file=sys.stderr)
+            return 1
+        case Success(out_dir):
+            pass
+
     strata_tuple = tuple(s.strip() for s in args.strata.split(",") if s.strip())
     selected_strata: Maybe[tuple[str, ...]] = Some(strata_tuple) if strata_tuple else Nothing
-    out_dir = args.output_dir if args.output_dir.is_absolute() else repo_root / args.output_dir
 
     cfg = RunBenchmarkCliConfig(
         preset=valid_preset,
@@ -766,6 +934,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         cohort_ids=tuple(c.strip() for c in str(args.cohorts).split(",") if c.strip()),
         test_cohort_ids=tuple(c.strip() for c in str(args.test_cohorts).split(",") if c.strip()),
         selected_strata=selected_strata,
+        data_dir=Some(data_paths.data_root),
         meta42_deconv_dir=meta42_deconv_maybe,
         output_dir=out_dir,
         n_bootstrap=int(args.n_bootstrap),
@@ -788,9 +957,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             pass
 
     req_genes = collect_required_genes(classifiers)
-    cohorts = load_trimmed_cohorts(cfg.cohort_ids, req_genes, repo_root)
+    cohorts = load_trimmed_cohorts(cfg.cohort_ids, req_genes, repo_root, data_dir=cfg.data_dir)
     holdout_maybe: Maybe[Sequence[MultiOmicCohort]] = (
-        Some(load_trimmed_cohorts(cfg.test_cohort_ids, req_genes, repo_root))
+        Some(load_trimmed_cohorts(cfg.test_cohort_ids, req_genes, repo_root, data_dir=cfg.data_dir))
         if cfg.eval_mode == "holdout" and cfg.test_cohort_ids
         else Nothing
     )
