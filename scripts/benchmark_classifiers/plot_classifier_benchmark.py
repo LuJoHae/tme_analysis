@@ -2,7 +2,7 @@
 """plot_classifier_benchmark.py: Standalone CLI to plot all benchmark, survival, DCA, and perturbation metrics.
 
 Reads `.parquet` outputs produced by `run_classifier_benchmark.py` (or `3e1`/`3e5`) and exports
-publication-grade Altair vector graphics (`.svg` and optional 300 DPI `.png` rasters) across:
+vector graphics (`.svg` and optional 300 DPI `.png` rasters) across:
   - All 8 classification/calibration metrics (`roc_auc`, `pr_auc`, `mcc`, `f2_score`,
     `recall`, `precision`, `accuracy`, `brier_score`): per-cohort heatmaps, 8-panel and single-metric
     DerSimonian-Laird forest plots, and grouped cohort comparison bar charts
