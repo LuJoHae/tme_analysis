@@ -815,93 +815,76 @@ def test_eiger_store_repo_and_scratch_data_end_to_end_cli(
     assert store_files_after == store_files_before
 
 
-def test_eiger_sbatch_launcher_syntax_and_login_submission(tmp_path: Path) -> None:
-    """Verify bash syntax, --wrapper-help, $STORE path rejection, and sbatch argument forwarding."""
+def test_eiger_init_env_and_sbatch_scripts(tmp_path: Path) -> None:
+    """Verify syntax and environment wiring of `init_eiger_env.sh` and `run_classifier_benchmark_eiger.sbatch`."""
+    init_script = REPO_ROOT / "scripts" / "benchmark_classifiers" / "init_eiger_env.sh"
     sbatch_script = REPO_ROOT / "scripts" / "benchmark_classifiers" / "run_classifier_benchmark_eiger.sbatch"
+    assert init_script.is_file()
     assert sbatch_script.is_file()
 
-    syntax_chk = subprocess.run(["bash", "-n", str(sbatch_script)], capture_output=True, text=True, check=False)
-    assert syntax_chk.returncode == 0, syntax_chk.stderr
+    for script_path in (init_script, sbatch_script):
+        chk = subprocess.run(["bash", "-n", str(script_path)], capture_output=True, text=True, check=False)
+        assert chk.returncode == 0, chk.stderr
 
-    help_chk = subprocess.run(
-        ["bash", str(sbatch_script), "--wrapper-help"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert help_chk.returncode == 0
-    assert "SLURM_ACCOUNT" in help_chk.stdout
+    sbatch_text = sbatch_script.read_text(encoding="utf-8")
+    assert "#SBATCH --account=em25" in sbatch_text
+    assert "#SBATCH --partition=normal" in sbatch_text
+    assert 'TME_DATA_DIR="$SCRATCH/data"' in sbatch_text
+    assert 'UV_PROJECT_ENVIRONMENT="$SCRATCH/.venvs/tme_analysis"' in sbatch_text
 
-    # Mock sbatch and uv in an isolated $STORE + $SCRATCH layout to verify login-node self-submission
     mock_bin = tmp_path / "bin"
     mock_bin.mkdir()
-    captured_args_file = tmp_path / "sbatch_captured.txt"
-    mock_sbatch = mock_bin / "sbatch"
-    mock_sbatch.write_text(
-        f'#!/usr/bin/env bash\nprintf "%s\\n" "$@" > "{captured_args_file}"\necho "Submitted batch job 999001"\n',
+    srun_log = tmp_path / "srun_captured.txt"
+    uv_log = tmp_path / "uv_captured.txt"
+
+    mock_srun = mock_bin / "srun"
+    mock_srun.write_text(
+        f'#!/usr/bin/env bash\nprintf "%s\\n" "$@" > "{srun_log}"\n',
         encoding="utf-8",
     )
-    mock_sbatch.chmod(0o755)
+    mock_srun.chmod(0o755)
 
     mock_uv = mock_bin / "uv"
-    mock_uv.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    mock_uv.write_text(
+        f'#!/usr/bin/env bash\nprintf "DATA=%s\\nVENV=%s\\nARGS=%s\\n" "$TME_DATA_DIR" "$UV_PROJECT_ENVIRONMENT" "$*" > "{uv_log}"\n',
+        encoding="utf-8",
+    )
     mock_uv.chmod(0o755)
 
-    store_dir = tmp_path / "store_root"
     scratch_dir = tmp_path / "scratch_root"
-    venv_bin = scratch_dir / ".venvs" / "tme_analysis" / "bin"
-    venv_bin.mkdir(parents=True)
-    fake_py = venv_bin / "python"
-    fake_py.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
-    fake_py.chmod(0o755)
-
-    base_env = {
+    env_vars = {
         "PATH": f"{mock_bin}:/usr/bin:/bin",
-        "USER": "testuser",
         "HOME": str(tmp_path),
-        "STORE": str(store_dir),
         "SCRATCH": str(scratch_dir),
-        "REPO_ROOT": str(REPO_ROOT),
+        "SLURM_CPUS_PER_TASK": "8",
     }
 
-    # Missing $SCRATCH/data must fail pre-flight before invoking sbatch
-    missing_data_run = subprocess.run(
-        ["bash", str(sbatch_script), "--classifier", "Gene_CXCL9"],
-        env=base_env,
+    init_run = subprocess.run(
+        ["bash", str(init_script)],
+        cwd=REPO_ROOT,
+        env=env_vars,
         capture_output=True,
         text=True,
         check=False,
     )
-    assert missing_data_run.returncode != 0
-    assert not captured_args_file.exists()
+    assert init_run.returncode == 0, init_run.stderr
+    srun_tokens = srun_log.read_text(encoding="utf-8").splitlines()
+    assert "-p" in srun_tokens and "xfer" in srun_tokens
+    assert srun_tokens[-5:] == ["uv", "sync", "--frozen", "--python", "3.14"]
 
-    # Create $SCRATCH/data and verify TME_DATA_DIR inside $STORE is rejected
-    (scratch_dir / "data").mkdir(parents=True)
-    bad_store_env = {**base_env, "TME_DATA_DIR": str(store_dir / "data")}
-    store_data_run = subprocess.run(
-        ["bash", str(sbatch_script), "--classifier", "Gene_CXCL9"],
-        env=bad_store_env,
+    sbatch_run = subprocess.run(
+        ["bash", str(sbatch_script)],
+        cwd=REPO_ROOT,
+        env=env_vars,
         capture_output=True,
         text=True,
         check=False,
     )
-    assert store_data_run.returncode != 0
-    assert "cannot reside on persistent $STORE" in store_data_run.stderr
-
-    # Valid pre-flight submits via sbatch with em25/normal, $SCRATCH/slurm_logs, and forwarded CLI args
-    ok_run = subprocess.run(
-        ["bash", str(sbatch_script), "--classifier", "Gene_CXCL9", "--vs-simple", "--eval-mode", "loco"],
-        env=base_env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert ok_run.returncode == 0, ok_run.stderr
-    sbatch_args = captured_args_file.read_text(encoding="utf-8").splitlines()
-    assert "-A" in sbatch_args and "em25" in sbatch_args
-    assert "-p" in sbatch_args and "normal" in sbatch_args
-    assert any(str(scratch_dir / "slurm_logs") in arg for arg in sbatch_args)
-    assert sbatch_args[-5:] == ["--classifier", "Gene_CXCL9", "--vs-simple", "--eval-mode", "loco"]
+    assert sbatch_run.returncode == 0, sbatch_run.stderr
+    uv_out = uv_log.read_text(encoding="utf-8")
+    assert f"DATA={scratch_dir}/data" in uv_out
+    assert f"VENV={scratch_dir}/.venvs/tme_analysis" in uv_out
+    assert "run_classifier_benchmark.py" in uv_out
 
 
 
